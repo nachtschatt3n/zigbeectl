@@ -38,6 +38,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
     let slzb = SlzbClient::new(&coord.host)?;
 
     let ha_sensors = slzb.ha_sensors().ok();
+    let ha_info = slzb.ha_info().ok();
     let ping = slzb.ping().unwrap_or(false);
     let serial_reachable = tcp_reachable(&coord.host, coord.serial_port, Duration::from_secs(2));
 
@@ -53,6 +54,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
         "serial_port": coord.serial_port,
         "serial_reachable": serial_reachable,
         "http_ping": ping,
+        "info": ha_info,
         "ha_sensors": ha_sensors,
         "coordinator": coordinator_info,
     });

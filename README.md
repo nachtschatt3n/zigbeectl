@@ -121,7 +121,7 @@ zigbeectl router restart-radio             # guarded "Zigbee Restart" (radio-onl
 zigbeectl router reconnect                 # guarded "Router Reconnect"
 ```
 
-> **Note:** the SLZB `/api2` write codes for reboot / radio-restart / reconnect are not yet mapped (see [Open items](#open-items)); those commands currently report a clear "not yet wired" message rather than guessing an action code.
+> The SLZB `/api2` control codes are taken from SMLIGHT's own [`pysmlight`](https://github.com/smlight-tech/pysmlight) library (`action=4` + `cmd=3` reboot / `cmd=1` radio-restart / `cmd=0` router-reconnect). The destructive commands — `cmd=2` bootloader/Flash-Mode, `cmd=9` factory reset, `cmd=11` IEEE write — are **not representable** by the CLI (see [Safety & guards](#safety--guards)). `ping`/`status` use the side-effect-free `GET /ha_info`, never `/api2`.
 
 ### db — recovery
 ```bash
@@ -149,7 +149,7 @@ zigbeectl enforces the operational rules from `docs/sops/zigbee2mqtt.md` **by co
 
 - **permit_join close is always `{"time":0}`.** The payload builder cannot emit `{"value":false}`.
 - **Force-remove runs a 3-step pre-flight.** `--force` snapshots the device list, requires the IEEE/name to resolve to a real listed device, prints it, and demands confirmation before adding `"force":true`.
-- **No Flash-Mode.** There is no command or code path that reaches the SLZB bootloader/Flash-Mode action (which wipes the radio's IEEE NV). `router restart-radio` is hard-wired to "Zigbee Restart".
+- **No Flash-Mode / factory-reset / IEEE-write.** These destructive `/api2` commands (`cmd` 2, 9, 11) are not representable by `SlzbAction` and are listed in `api::FORBIDDEN`; `control()` refuses them even if reached. `router restart-radio` is hard-wired to "Zigbee Restart" (`cmd=1`).
 - **Snapshot before DB edits.** `db inject`/`db rollback` snapshot `/data/database.db` first and never auto-run a scale-to-0 + edit on the live mesh — they emit the exact, filled-in recovery sequence for you to run.
 - **Known-normal quirks aren't alarms.** `health` never flags the coordinator being absent from `bridge/devices` (by design) and judges the router by its `bridge/devices` row + network map rather than its (unreliable) availability.
 
@@ -157,7 +157,7 @@ zigbeectl enforces the operational rules from `docs/sops/zigbee2mqtt.md` **by co
 
 ## Open items
 
-- **SLZB `/api2` write-action codes** (reboot / Zigbee-Restart / Router-Reconnect) and the **SLZB log endpoint** are not yet mapped; capture them from the SLZB-OS UI and wire `slzb.rs`. Until then those controls fail safe and `logs` folds in SLZB telemetry rather than a true device log stream. The read paths (`status`, `ping`, `health`) work today.
+- **SLZB control codes are wired** from [`pysmlight`](https://github.com/smlight-tech/pysmlight) and covered by tests. The one remaining enhancement is a **true live SLZB log/event stream**: SLZB-OS exposes an `/events` Server-Sent-Events endpoint that `zigbeectl logs` could stream for the `coord`/`router` sources (today it folds in `/ha_sensors` telemetry as a status header). See [`docs/slzb-api.md`](docs/slzb-api.md) for the full endpoint map.
 
 ## Development
 

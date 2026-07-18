@@ -45,15 +45,19 @@ These encode `docs/sops/zigbee2mqtt.md` from the cberg homelab and are enforced 
 Every guard has a unit test asserting the rule. If you change a guard, the test
 must change with a clear justification.
 
-## Adding the SLZB write-action codes (open item)
+## SLZB API codes
 
-`SlzbAction::code()` returns `None` for reboot / Zigbee-Restart / Router-Reconnect
-because the `/api2?action=…&cmd=…` codes aren't documented. To wire them:
+The `/api2` control codes are wired from SMLIGHT's own `pysmlight` library and
+documented in [`docs/slzb-api.md`](docs/slzb-api.md). `SlzbAction::request()`
+returns `(action, cmd, idx)`; `src/slzb.rs::api::FORBIDDEN` lists the destructive
+commands (`cmd` 2 bootloader/Flash-Mode, 9 factory reset, 11 IEEE write) that must
+**never** be issued — no `SlzbAction` variant maps to them, and `control()` also
+refuses them at runtime. A test asserts this.
 
-1. Open the SLZB-OS web UI (Settings and Tools → General settings) with browser
-   automation + network capture; record the exact `/api2` request each button fires.
-2. Map them in `SlzbAction::code()`. **Never** map the "Zigbee Flash Mode" button.
-3. Add a test; document the codes in the README open-items section.
+**Remaining enhancement:** stream the SLZB `/events` SSE endpoint into
+`zigbeectl logs` as a live `coord`/`router` source (needs a no-timeout HTTP client
+for the long-lived stream). Today `logs` folds in `/ha_sensors` telemetry instead.
+If you add any new control, keep it out of `FORBIDDEN` and add a query-param test.
 
 ## Conventions
 

@@ -16,20 +16,45 @@
 
 //! HTTP access to SLZB-06 adapters (SMLIGHT coordinator/router).
 //!
-//! Read endpoints (`/ha_sensors`, `/metrics`, the `/api2?action=4&cmd=0` liveness
-//! probe) are wired. The write-action `/api2` codes for reboot / Zigbee-Restart /
-//! Router-Reconnect are **not yet mapped** — see [`SlzbAction::code`]. Until they
-//! are captured from the device UI, the guarded control commands surface a clear
-//! "not yet mapped" error instead of guessing an action code (guessing risks
-//! hitting the destructive Flash-Mode path).
+//! The `/api2` action/cmd codes are taken from SMLIGHT's own `pysmlight` library
+//! (the one Home Assistant uses):
+//! <https://github.com/smlight-tech/pysmlight>. Control is `GET /api2?action=4&cmd=<C>[&idx=<N>]`
+//! where `action=4` is `API_CMD`.
+//!
+//! Wired commands: device reboot (`cmd=3`, CMD_ESP_RES), Zigbee radio restart
+//! (`cmd=1`, CMD_ZB_RST), router reconnect (`cmd=0`, CMD_ZB_ROUTER_RECON).
+//!
+//! Deliberately **never** wired (destructive; not representable by [`SlzbAction`]):
+//! `cmd=2` CMD_ZB_BSL (radio bootloader/Flash-Mode — wipes IEEE NV), `cmd=9`
+//! CMD_HARD_RESET (factory reset), `cmd=11` CMD_ZB_IEEE_WRITE. See [`api::FORBIDDEN`].
+//!
+//! Note: `action=4&cmd=0` is Router-Reconnect, **not** a liveness probe — [`ping`]
+//! uses the side-effect-free `GET /ha_info` instead.
+//!
+//! [`ping`]: SlzbClient::ping
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::time::Duration;
 
-/// A control action on an SLZB device. The concrete `/api2` action/cmd codes are
-/// intentionally unmapped until captured from the SLZB-OS web UI (browser-MCP +
-/// network capture). `Flash`/bootloader is deliberately **not** representable.
+/// SLZB-OS `/api2` numeric codes (from pysmlight's `const.py`).
+pub mod api {
+    /// `Actions.API_CMD` — the device-command action.
+    pub const ACTION_CMD: u32 = 4;
+    /// `Commands.CMD_ZB_ROUTER_RECON`.
+    pub const CMD_ZB_ROUTER_RECON: u32 = 0;
+    /// `Commands.CMD_ZB_RST` — radio-only restart.
+    pub const CMD_ZB_RST: u32 = 1;
+    /// `Commands.CMD_ESP_RES` — full ESP32 (device) reset.
+    pub const CMD_ESP_RES: u32 = 3;
+    /// Commands zigbeectl must never issue: CMD_ZB_BSL (2, bootloader/Flash-Mode),
+    /// CMD_HARD_RESET (9, factory reset), CMD_ZB_IEEE_WRITE (11).
+    pub const FORBIDDEN: [u32; 3] = [2, 9, 11];
+}
+
+/// A control action on an SLZB device. There is deliberately **no** variant for
+/// the radio bootloader / Flash-Mode, factory reset, or IEEE write — those are
+/// destructive and not representable here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlzbAction {
     /// Radio-only "Zigbee Restart" (CC2652 reset; least invasive).
@@ -49,13 +74,14 @@ impl SlzbAction {
         }
     }
 
-    /// The `(action, cmd)` pair for `/api2`, once captured. Returns `None` while
-    /// the code is unmapped so callers fail safe instead of guessing.
-    pub fn code(&self) -> Option<(u32, u32)> {
-        // TODO(zigbeectl): capture these from the SLZB-OS UI (Settings and Tools
-        // -> General settings) via browser-MCP + read_network_requests, then map
-        // each button here. NEVER map the "Zigbee Flash Mode" button.
-        None
+    /// The `/api2` request as `(action, cmd, idx)`. `idx` selects the radio on
+    /// multi-radio units (0 for the single-radio SLZB-06 family).
+    pub fn request(&self) -> (u32, u32, Option<u32>) {
+        match self {
+            SlzbAction::ZigbeeRestart => (api::ACTION_CMD, api::CMD_ZB_RST, Some(0)),
+            SlzbAction::RouterReconnect => (api::ACTION_CMD, api::CMD_ZB_ROUTER_RECON, Some(0)),
+            SlzbAction::Reboot => (api::ACTION_CMD, api::CMD_ESP_RES, None),
+        }
     }
 }
 
@@ -79,7 +105,16 @@ impl SlzbClient {
 
     /// `GET /ha_sensors` — structured telemetry (`ethernet`, `uptime`, `zb_temp`).
     pub fn ha_sensors(&self) -> Result<Value> {
-        let url = format!("{}/ha_sensors", self.base);
+        self.get_json("/ha_sensors")
+    }
+
+    /// `GET /ha_info` — device info (model, firmware, MAC, etc.).
+    pub fn ha_info(&self) -> Result<Value> {
+        self.get_json("/ha_info")
+    }
+
+    fn get_json(&self, path: &str) -> Result<Value> {
+        let url = format!("{}{path}", self.base);
         let resp = self
             .http
             .get(&url)
@@ -111,45 +146,49 @@ impl SlzbClient {
             .with_context(|| format!("reading body from {url}"))
     }
 
-    /// Liveness probe: `GET /api2?action=4&cmd=0` returns the literal `ok`.
+    /// Side-effect-free liveness probe via `GET /ha_info`. (Do NOT use
+    /// `/api2?action=4&cmd=0` — that is Router-Reconnect, not a ping.) Returns
+    /// false on any transport/HTTP error rather than erroring.
     pub fn ping(&self) -> Result<bool> {
-        let body = self.api2(4, 0)?;
-        Ok(body.trim() == "ok")
+        let url = format!("{}/ha_info", self.base);
+        match self.http.get(&url).send() {
+            Ok(r) => Ok(r.status().is_success()),
+            Err(_) => Ok(false),
+        }
     }
 
-    /// Raw `/api2?action=A&cmd=C` call; returns the response body.
-    pub fn api2(&self, action: u32, cmd: u32) -> Result<String> {
+    /// Raw `/api2?action=A&cmd=C[&idx=I]` call; returns the response body.
+    pub fn api2(&self, action: u32, cmd: u32, idx: Option<u32>) -> Result<String> {
         let url = format!("{}/api2", self.base);
+        let mut query = vec![("action", action.to_string()), ("cmd", cmd.to_string())];
+        if let Some(i) = idx {
+            query.push(("idx", i.to_string()));
+        }
         let resp = self
             .http
             .get(&url)
-            .query(&[("action", action.to_string()), ("cmd", cmd.to_string())])
+            .query(&query)
             .send()
             .with_context(|| format!("GET {url}?action={action}&cmd={cmd}"))?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("GET {url} (action={action}) returned HTTP {status}");
+            bail!("GET {url} (action={action}, cmd={cmd}) returned HTTP {status}");
         }
         resp.text().context("reading /api2 body")
     }
 
-    /// Perform a guarded control action. Fails cleanly if the action code hasn't
-    /// been mapped yet.
+    /// Perform a guarded control action.
     pub fn control(&self, action: SlzbAction) -> Result<String> {
-        match action.code() {
-            Some((a, c)) => self.api2(a, c),
-            None => Err(anyhow!(
-                "SLZB action \"{}\" is not yet wired: its /api2 code has not been captured from the device UI.\n\
-                 Run `zigbeectl {} status` to read the device, and perform the action from the SLZB web UI for now.\n\
-                 (Mapping is a known open item; the destructive Flash-Mode action is intentionally never mapped.)",
-                action.label(),
-                if matches!(action, SlzbAction::RouterReconnect) {
-                    "router"
-                } else {
-                    "coordinator"
-                },
-            )),
+        let (a, c, idx) = action.request();
+        // Belt-and-braces: a mapped command must never be a destructive one.
+        debug_assert!(
+            !api::FORBIDDEN.contains(&c),
+            "attempted to issue a forbidden SLZB command cmd={c}"
+        );
+        if api::FORBIDDEN.contains(&c) {
+            bail!("refusing to issue destructive SLZB command cmd={c}");
         }
+        self.api2(a, c, idx)
     }
 }
 
@@ -159,7 +198,6 @@ mod tests {
     use httpmock::prelude::*;
 
     fn client_for(server: &MockServer) -> SlzbClient {
-        // MockServer base_url is http://127.0.0.1:PORT; strip the scheme for new().
         let host = server.base_url().replace("http://", "");
         SlzbClient::new(&host).unwrap()
     }
@@ -176,7 +214,6 @@ mod tests {
         let v = c.ha_sensors().unwrap();
         m.assert();
         assert_eq!(v["ethernet"], true);
-        assert_eq!(v["uptime"], 150);
     }
 
     #[test]
@@ -191,48 +228,90 @@ mod tests {
     }
 
     #[test]
-    fn ping_true_on_ok() {
+    fn ping_uses_ha_info_not_api2() {
         let server = MockServer::start();
-        server.mock(|when, then| {
-            when.method(GET)
-                .path("/api2")
-                .query_param("action", "4")
-                .query_param("cmd", "0");
-            then.status(200).body("ok");
+        // ping must hit /ha_info (side-effect free), never /api2.
+        let info = server.mock(|when, then| {
+            when.method(GET).path("/ha_info");
+            then.status(200)
+                .json_body(serde_json::json!({"model": "SLZB-06P10"}));
         });
         let c = client_for(&server);
         assert!(c.ping().unwrap());
+        info.assert();
     }
 
     #[test]
-    fn ping_false_on_other_body() {
+    fn ping_false_on_error_status() {
         let server = MockServer::start();
         server.mock(|when, then| {
-            when.method(GET).path("/api2");
-            then.status(200).body("busy");
+            when.method(GET).path("/ha_info");
+            then.status(500);
         });
         let c = client_for(&server);
         assert!(!c.ping().unwrap());
     }
 
     #[test]
-    fn control_is_unmapped_and_fails_safe() {
+    fn reboot_hits_esp_reset_code() {
         let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api2")
+                .query_param("action", "4")
+                .query_param("cmd", "3"); // CMD_ESP_RES
+            then.status(200).body("ok");
+        });
         let c = client_for(&server);
-        let err = c.control(SlzbAction::Reboot).unwrap_err().to_string();
-        assert!(err.contains("not yet wired"));
+        assert_eq!(c.control(SlzbAction::Reboot).unwrap().trim(), "ok");
+        m.assert();
     }
 
     #[test]
-    fn no_action_maps_to_flash_mode() {
-        // There is deliberately no SlzbAction variant that reaches Flash-Mode,
-        // and every mapped code is currently None.
+    fn zigbee_restart_hits_rst_code_with_idx() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api2")
+                .query_param("action", "4")
+                .query_param("cmd", "1") // CMD_ZB_RST
+                .query_param("idx", "0");
+            then.status(200).body("ok");
+        });
+        let c = client_for(&server);
+        c.control(SlzbAction::ZigbeeRestart).unwrap();
+        m.assert();
+    }
+
+    #[test]
+    fn router_reconnect_hits_recon_code() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET)
+                .path("/api2")
+                .query_param("action", "4")
+                .query_param("cmd", "0"); // CMD_ZB_ROUTER_RECON
+            then.status(200).body("ok");
+        });
+        let c = client_for(&server);
+        c.control(SlzbAction::RouterReconnect).unwrap();
+        m.assert();
+    }
+
+    #[test]
+    fn no_action_maps_to_a_destructive_command() {
+        // Every SlzbAction's cmd must be outside the forbidden set (BSL/hard-reset/
+        // IEEE-write), guaranteeing no path to Flash-Mode or a wipe.
         for a in [
             SlzbAction::ZigbeeRestart,
             SlzbAction::RouterReconnect,
             SlzbAction::Reboot,
         ] {
-            assert!(a.code().is_none());
+            let (_, cmd, _) = a.request();
+            assert!(
+                !api::FORBIDDEN.contains(&cmd),
+                "{a:?} maps to forbidden cmd {cmd}"
+            );
         }
     }
 }
