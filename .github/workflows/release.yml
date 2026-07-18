@@ -14,6 +14,11 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# The create-release job needs write access to publish a GitHub Release; the
+# default GITHUB_TOKEN is read-only on repos created after Feb 2023.
+permissions:
+  contents: write
+
 jobs:
   build-release:
     name: Build Release
