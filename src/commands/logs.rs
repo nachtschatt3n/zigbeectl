@@ -241,9 +241,15 @@ fn slzb_status_record(source: &str, host: &str) -> LogRecord {
     let line = match SlzbClient::new(host).and_then(|c| c.ha_sensors()) {
         Ok(s) => format!(
             "telemetry ethernet={} uptime={} zb_temp={} (true log stream: pending endpoint mapping)",
-            s.get("ethernet").map(|v| v.to_string()).unwrap_or_default(),
-            s.get("uptime").map(|v| v.to_string()).unwrap_or_default(),
-            s.get("zb_temp").map(|v| v.to_string()).unwrap_or_default(),
+            crate::slzb::sensor_field(&s, "ethernet")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            crate::slzb::sensor_field(&s, "uptime")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            crate::slzb::sensor_field(&s, "zb_temp")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
         ),
         Err(e) => format!("unreachable: {e}"),
     };

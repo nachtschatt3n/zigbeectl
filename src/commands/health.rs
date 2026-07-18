@@ -168,7 +168,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         if let Ok(slzb) = SlzbClient::new(&coord.host) {
             match slzb.ha_sensors() {
                 Ok(s) => {
-                    let eth = s.get("ethernet").and_then(|v| v.as_bool());
+                    let eth = crate::slzb::sensor_field(&s, "ethernet").and_then(|v| v.as_bool());
                     checks.push(check(
                         "coordinator ethernet",
                         match eth {
@@ -190,7 +190,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     {
         match slzb.ha_sensors() {
             Ok(s) => {
-                let eth = s.get("ethernet").and_then(|v| v.as_bool());
+                let eth = crate::slzb::sensor_field(&s, "ethernet").and_then(|v| v.as_bool());
                 checks.push(check(
                     "router ethernet",
                     match eth {

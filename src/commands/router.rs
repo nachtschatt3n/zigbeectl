@@ -53,7 +53,7 @@ pub fn status(ctx: &Ctx) -> Result<()> {
         "host": router.host,
         "ieee": router.ieee,
         "http_ping": ping,
-        "ethernet": ha_sensors.as_ref().and_then(|s| s.get("ethernet").cloned()),
+        "ethernet": ha_sensors.as_ref().and_then(|s| crate::slzb::sensor_field(s, "ethernet").cloned()),
         "ha_sensors": ha_sensors,
         "device": device_row,
         "note": "router availability is unreliable by design; judge liveness by \

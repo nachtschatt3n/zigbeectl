@@ -85,6 +85,20 @@ impl SlzbAction {
     }
 }
 
+/// Extract a field from an `/ha_sensors` (or `/ha_info`) payload, tolerating the
+/// `{"Sensors": {...}}` / `{"Info": {...}}` wrapper SLZB-OS uses.
+pub fn sensor_field<'a>(payload: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(v) = payload.get(key) {
+        return Some(v);
+    }
+    for wrapper in ["Sensors", "Info"] {
+        if let Some(v) = payload.get(wrapper).and_then(|w| w.get(key)) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 pub struct SlzbClient {
     base: String,
     http: reqwest::blocking::Client,
@@ -296,6 +310,24 @@ mod tests {
         let c = client_for(&server);
         c.control(SlzbAction::RouterReconnect).unwrap();
         m.assert();
+    }
+
+    #[test]
+    fn sensor_field_tolerates_wrapper() {
+        let flat = serde_json::json!({"ethernet": true});
+        let wrapped = serde_json::json!({"Sensors": {"ethernet": true, "zb_temp": "48.7"}});
+        let info = serde_json::json!({"Info": {"MAC": "aa:bb"}});
+        assert_eq!(
+            sensor_field(&flat, "ethernet"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            sensor_field(&wrapped, "ethernet"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(sensor_field(&wrapped, "zb_temp").unwrap(), "48.7");
+        assert_eq!(sensor_field(&info, "MAC").unwrap(), "aa:bb");
+        assert!(sensor_field(&wrapped, "missing").is_none());
     }
 
     #[test]

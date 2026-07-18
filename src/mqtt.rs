@@ -72,6 +72,9 @@ impl MqttClient {
         let mut opts = MqttOptions::new(client_id, &broker.host, broker.port);
         opts.set_keep_alive(Duration::from_secs(15));
         opts.set_clean_session(true);
+        // Zigbee2MQTT retained topics (bridge/devices, bridge/info) are large —
+        // tens of KB on a real mesh — and blow past rumqttc's 10 KB default.
+        opts.set_max_packet_size(10 * 1024 * 1024, 1024 * 1024);
         if let Some(user) = &broker.username {
             opts.set_credentials(user, broker.password.clone().unwrap_or_default());
         }
