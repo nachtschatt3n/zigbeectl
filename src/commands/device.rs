@@ -136,23 +136,58 @@ pub fn stale(ctx: &Ctx, days: f64) -> Result<()> {
     let devices = read_devices(ctx)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let threshold_ms = (days * 86_400_000.0) as i64;
+
+    // `bridge/devices` has no `last_seen` on many installs (this one included);
+    // the network map's `lastSeen` is the authoritative signal for sleepy/absent
+    // devices, so fetch it when any device lacks a bridge-level last_seen.
+    let need_map = devices.iter().any(|d| last_seen_ms(d).is_none());
+    let mesh = if need_map {
+        ctx.note("bridge/devices lacks last_seen; fetching network map for lastSeen…");
+        ctx.mqtt()
+            .and_then(|m| super::bridge::fetch_mesh(&m, false, std::time::Duration::from_secs(75)))
+            .ok()
+    } else {
+        None
+    };
+    let mesh_last_seen = |ieee: &str| -> Option<i64> {
+        mesh.as_ref()
+            .and_then(|m| super::bridge::mesh_node(m, ieee))
+            .and_then(super::bridge::node_last_seen)
+    };
+
     let mut stale: Vec<Value> = Vec::new();
     for d in &devices {
-        if let Some(last_ms) = last_seen_ms(d) {
+        let ieee = d.get("ieee_address").and_then(|v| v.as_str()).unwrap_or("");
+        let (last_ms, source) = match last_seen_ms(d) {
+            Some(ms) => (Some(ms), "bridge/devices"),
+            None => (mesh_last_seen(ieee), "network-map"),
+        };
+        if let Some(last_ms) = last_ms {
             let age = now_ms - last_ms;
             if age > threshold_ms {
                 let mut row = flatten_device(d);
                 if let Some(obj) = row.as_object_mut() {
-                    let age_days = age as f64 / 86_400_000.0;
                     obj.insert(
                         "age_days".into(),
-                        serde_json::json!(format!("{age_days:.1}")),
+                        serde_json::json!(format!("{:.1}", age as f64 / 86_400_000.0)),
                     );
+                    obj.insert("last_seen_source".into(), serde_json::json!(source));
                 }
                 stale.push(row);
             }
         }
     }
+    stale.sort_by(|a, b| {
+        let pa: f64 = a["age_days"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        let pb: f64 = b["age_days"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+    });
     ctx.render(
         &Value::Array(stale),
         &[
@@ -160,7 +195,7 @@ pub fn stale(ctx: &Ctx, days: f64) -> Result<()> {
             "friendly_name",
             "type",
             "age_days",
-            "last_seen",
+            "last_seen_source",
         ],
     )
 }

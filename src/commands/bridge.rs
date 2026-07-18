@@ -15,13 +15,81 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 //! `bridge` subcommands: info / state / health / map / devices.
+//!
+//! Also hosts the reusable network-map helpers ([`fetch_mesh`] and the `mesh_*`
+//! accessors) that `health` and `device stale` rely on — the network map is the
+//! only reliable signal for router mesh-membership and device `lastSeen` (the
+//! router reports `availability:false` by design and `bridge/devices` has no
+//! `last_seen` on this install).
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use serde_json::Value;
 use std::time::Duration;
 
 use super::Ctx;
 use super::device;
 use crate::guards;
+use crate::mqtt::MqttClient;
+
+/// Request a network map and return the inner `{nodes, links}` object
+/// (`data.value` of the response).
+pub fn fetch_mesh(mqtt: &MqttClient, routes: bool, timeout: Duration) -> Result<Value> {
+    let payload = guards::networkmap_payload(routes);
+    let resp = mqtt.request_response(
+        "bridge/request/networkmap",
+        &payload,
+        "bridge/response/networkmap",
+        timeout,
+    )?;
+    resp.get("data")
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .ok_or_else(|| anyhow!("networkmap response missing data.value"))
+}
+
+/// The node object for `ieee` in a mesh `{nodes, links}` value.
+pub fn mesh_node<'a>(mesh: &'a Value, ieee: &str) -> Option<&'a Value> {
+    mesh.get("nodes")?
+        .as_array()?
+        .iter()
+        .find(|n| n.get("ieeeAddr").and_then(|v| v.as_str()) == Some(ieee))
+}
+
+/// Count links touching `ieee` (as source or target).
+pub fn mesh_link_count(mesh: &Value, ieee: &str) -> usize {
+    let hit = |side: &str, l: &Value| {
+        l.get(side)
+            .and_then(|s| s.get("ieeeAddr"))
+            .and_then(|v| v.as_str())
+            == Some(ieee)
+    };
+    mesh.get("links")
+        .and_then(|l| l.as_array())
+        .map(|links| {
+            links
+                .iter()
+                .filter(|l| hit("source", l) || hit("target", l))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// A node's `lastSeen` epoch millis, if present.
+pub fn node_last_seen(node: &Value) -> Option<i64> {
+    node.get("lastSeen").and_then(|v| v.as_i64())
+}
+
+/// A node's `failed` list (e.g. `["lqi","routingTable"]`).
+pub fn node_failed(node: &Value) -> Vec<String> {
+    node.get("failed")
+        .and_then(|f| f.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 pub fn info(ctx: &Ctx) -> Result<()> {
     let mqtt = ctx.mqtt()?;
@@ -67,4 +135,49 @@ pub fn map(ctx: &Ctx, routes: bool) -> Result<()> {
         Duration::from_secs(90),
     )?;
     ctx.render(&v, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_mesh() -> Value {
+        json!({
+            "nodes": [
+                {"ieeeAddr": "0xCOORD", "type": "Coordinator"},
+                {"ieeeAddr": "0xROUTER", "type": "Router", "failed": ["lqi", "routingTable"], "lastSeen": 1000},
+                {"ieeeAddr": "0xEND", "type": "EndDevice", "lastSeen": 2000}
+            ],
+            "links": [
+                {"source": {"ieeeAddr": "0xCOORD"}, "target": {"ieeeAddr": "0xEND"}},
+                {"source": {"ieeeAddr": "0xEND"}, "target": {"ieeeAddr": "0xCOORD"}}
+            ]
+        })
+    }
+
+    #[test]
+    fn mesh_node_lookup() {
+        let m = sample_mesh();
+        assert!(mesh_node(&m, "0xROUTER").is_some());
+        assert!(mesh_node(&m, "0xNOPE").is_none());
+    }
+
+    #[test]
+    fn mesh_link_count_counts_both_sides() {
+        let m = sample_mesh();
+        assert_eq!(mesh_link_count(&m, "0xCOORD"), 2);
+        assert_eq!(mesh_link_count(&m, "0xEND"), 2);
+        assert_eq!(mesh_link_count(&m, "0xROUTER"), 0); // out of the mesh
+    }
+
+    #[test]
+    fn node_failed_and_last_seen() {
+        let m = sample_mesh();
+        let router = mesh_node(&m, "0xROUTER").unwrap();
+        assert_eq!(node_failed(router), vec!["lqi", "routingTable"]);
+        assert_eq!(node_last_seen(router), Some(1000));
+        let end = mesh_node(&m, "0xEND").unwrap();
+        assert!(node_failed(end).is_empty());
+    }
 }

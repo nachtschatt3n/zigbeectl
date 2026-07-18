@@ -18,14 +18,17 @@
 //!
 //! Each check is independent and failure-tolerant: a broker outage still lets the
 //! kube/HTTP checks run, and vice-versa. The coordinator is never flagged for
-//! being absent from `bridge/devices` (that's by design), and the router is
-//! judged by its `bridge/devices` row rather than availability.
+//! being absent from `bridge/devices` (that's by design), and the router's mesh
+//! membership is judged by the **network map** (links + `failed` + `lastSeen`) —
+//! not availability (false by design) or `ethernet` (core power/LAN only). The
+//! map scan adds ~30–60s; `--quick` skips it.
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 use super::Ctx;
+use super::bridge;
 use super::coordinator::tcp_reachable;
 use crate::kube::{Kube, RealRunner};
 use crate::slzb::SlzbClient;
@@ -53,8 +56,9 @@ fn check(name: &str, status: Status, detail: impl Into<String>) -> Value {
     json!({ "check": name, "status": status.as_str(), "detail": detail.into() })
 }
 
-pub fn run(ctx: &Ctx) -> Result<()> {
+pub fn run(ctx: &Ctx, quick: bool) -> Result<()> {
     let mut checks: Vec<Value> = Vec::new();
+    let now_ms = chrono::Utc::now().timestamp_millis();
 
     // --- Kubernetes: pod + HelmRelease ---
     let kube = Kube::new(&ctx.cfg.kube, RealRunner);
@@ -198,10 +202,61 @@ pub fn run(ctx: &Ctx) -> Result<()> {
                         Some(false) => Status::Warn,
                         None => Status::Info,
                     },
-                    format!("ethernet={eth:?} (mesh liveness: use `bridge map`)"),
+                    format!("ethernet={eth:?} (core power/LAN only — see 'router mesh')"),
                 ));
             }
             Err(e) => checks.push(check("router http", Status::Info, e.to_string())),
+        }
+    }
+
+    // --- Router mesh membership (the authoritative liveness signal) ---
+    // ethernet=true only proves the SLZB core is powered/on-LAN; a router can be
+    // out of the Zigbee mesh for weeks while still answering HTTP. The network
+    // map is the only reliable signal (router availability is false by design).
+    if let Some(router) = &ctx.cfg.router
+        && let Some(ieee) = router.ieee.as_deref()
+    {
+        if quick {
+            checks.push(check(
+                "router mesh",
+                Status::Info,
+                "skipped (--quick); run `zigbeectl bridge map` for mesh liveness",
+            ));
+        } else {
+            match ctx
+                .mqtt()
+                .and_then(|m| bridge::fetch_mesh(&m, true, Duration::from_secs(75)))
+            {
+                Ok(mesh) => match bridge::mesh_node(&mesh, ieee) {
+                    Some(node) => {
+                        let links = bridge::mesh_link_count(&mesh, ieee);
+                        let failed = bridge::node_failed(node);
+                        let age = bridge::node_last_seen(node)
+                            .map(|ms| format!("{:.1}d", (now_ms - ms) as f64 / 86_400_000.0))
+                            .unwrap_or_else(|| "?".into());
+                        let out_of_mesh = links == 0 || !failed.is_empty();
+                        checks.push(check(
+                            "router mesh",
+                            if out_of_mesh {
+                                Status::Fail
+                            } else {
+                                Status::Ok
+                            },
+                            format!("{links} links, failed={failed:?}, lastSeen {age}"),
+                        ));
+                    }
+                    None => checks.push(check(
+                        "router mesh",
+                        Status::Warn,
+                        "router not present in network map",
+                    )),
+                },
+                Err(e) => checks.push(check(
+                    "router mesh",
+                    Status::Info,
+                    format!("network map unavailable: {e}"),
+                )),
+            }
         }
     }
 

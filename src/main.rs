@@ -196,10 +196,17 @@ enum Command {
     /// Aggregate health snapshot of the whole stack.
     #[command(
         long_about = "Read-only checks across pod/HelmRelease, bridge state, permit_join, device \
-                      inventory + interviews, coordinator serial + ethernet, and router ethernet.",
-        after_help = "EXAMPLES:\n  zigbeectl health\n  zigbeectl health -o json"
+                      inventory + interviews, coordinator serial + ethernet, router ethernet, and \
+                      router mesh membership (via the network map — the only reliable router-drop \
+                      signal). Use --quick to skip the ~30–60s network-map scan.",
+        after_help = "EXAMPLES:\n  zigbeectl health\n  zigbeectl health --quick\n  zigbeectl health -o json"
     )]
-    Health,
+    Health {
+        /// Skip the network-map scan (faster, but won't catch a router that has
+        /// dropped out of the mesh).
+        #[arg(long)]
+        quick: bool,
+    },
 
     /// Detect ghost devices by comparing SLZB responders to bridge/devices.
     #[command(name = "ghost-scan", after_help = "EXAMPLES:\n  zigbeectl ghost-scan")]
@@ -418,7 +425,7 @@ fn run() -> Result<()> {
             )
         }
 
-        Command::Health => commands::health::run(&ctx),
+        Command::Health { quick } => commands::health::run(&ctx, *quick),
         Command::GhostScan => commands::ghost_scan(&ctx),
         Command::Completion { .. } => unreachable!("handled above"),
     }

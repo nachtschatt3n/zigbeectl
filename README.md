@@ -139,9 +139,16 @@ zigbeectl logs --source z2m,mosquitto --level warn
 
 ### health / ghost-scan
 ```bash
-zigbeectl health                           # aggregate read-only snapshot
+zigbeectl health                           # aggregate snapshot; includes a network-map
+                                           #   router mesh-liveness check (~30–60s)
+zigbeectl health --quick                   # skip the network-map scan
 zigbeectl ghost-scan                       # find orphan rows vs physical SLZBs
 ```
+
+`health` judges router mesh membership from the **network map** (links + `failed`
++ `lastSeen`), not from `ethernet`/availability — so a router that answers HTTP
+but has silently dropped out of the mesh is caught (a real failure mode: a router
+can be out of the mesh for weeks while still on the LAN).
 
 ## Safety & guards
 
@@ -151,7 +158,7 @@ zigbeectl enforces the operational rules from `docs/sops/zigbee2mqtt.md` **by co
 - **Force-remove runs a 3-step pre-flight.** `--force` snapshots the device list, requires the IEEE/name to resolve to a real listed device, prints it, and demands confirmation before adding `"force":true`.
 - **No Flash-Mode / factory-reset / IEEE-write.** These destructive `/api2` commands (`cmd` 2, 9, 11) are not representable by `SlzbAction` and are listed in `api::FORBIDDEN`; `control()` refuses them even if reached. `router restart-radio` is hard-wired to "Zigbee Restart" (`cmd=1`).
 - **Snapshot before DB edits.** `db inject`/`db rollback` snapshot `/data/database.db` first and never auto-run a scale-to-0 + edit on the live mesh — they emit the exact, filled-in recovery sequence for you to run.
-- **Known-normal quirks aren't alarms.** `health` never flags the coordinator being absent from `bridge/devices` (by design) and judges the router by its `bridge/devices` row + network map rather than its (unreliable) availability.
+- **Known-normal quirks aren't alarms.** `health` never flags the coordinator being absent from `bridge/devices` (by design) and judges the router's mesh membership by the network map (links + `failed` + `lastSeen`) rather than its (unreliable) availability or its `ethernet` state (core power/LAN only).
 
 `--dry-run` shows exactly what any mutating command would send without sending it; `--yes` skips confirmation prompts for automation.
 
