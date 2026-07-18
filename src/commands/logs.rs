@@ -155,18 +155,31 @@ fn source_color(source: &str) -> &'static str {
     }
 }
 
-/// Format a record as `[source] line`, colored when `use_color`.
+/// Local `HH:MM:SS` for a record's timestamp, or spaces if it has none.
+fn format_time(ts: Option<i64>) -> String {
+    match ts.and_then(chrono::DateTime::from_timestamp_millis) {
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S")
+            .to_string(),
+        None => "        ".to_string(),
+    }
+}
+
+/// Format a record as `HH:MM:SS [source] line`, colored when `use_color`.
 pub fn format_record(rec: &LogRecord, use_color: bool) -> String {
+    let time = format_time(rec.ts);
     if use_color {
         format!(
-            "{}[{:<9}]{} {}",
+            "\x1b[90m{}\x1b[0m {}[{:<9}]{} {}",
+            time,
             source_color(&rec.source),
             rec.source,
             RESET,
             rec.line
         )
     } else {
-        format!("[{:<9}] {}", rec.source, rec.line)
+        format!("{} [{:<9}] {}", time, rec.source, rec.line)
     }
 }
 
@@ -446,10 +459,15 @@ mod tests {
     }
 
     #[test]
-    fn format_record_prefixes_source() {
-        let r = rec(Some(1), "z2m", Some(Level::Info), "hello");
+    fn format_record_shows_time_and_source() {
+        let r = rec(Some(1_000), "z2m", Some(Level::Info), "hello");
         let s = format_record(&r, false);
-        assert!(s.starts_with("[z2m"));
+        assert!(s.contains("[z2m"));
         assert!(s.contains("hello"));
+        // A parsed timestamp renders as HH:MM:SS.
+        assert!(s.contains(':'));
+        // A record without a timestamp still formats (blank time column).
+        let r2 = rec(None, "coord", None, "telemetry");
+        assert!(format_record(&r2, false).contains("[coord"));
     }
 }

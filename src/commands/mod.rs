@@ -20,6 +20,8 @@ pub mod bridge;
 pub mod coordinator;
 pub mod db;
 pub mod device;
+pub mod events;
+pub mod group;
 pub mod health;
 pub mod logs;
 pub mod permit_join;
@@ -40,6 +42,10 @@ pub struct Ctx {
     pub render: RenderOpts,
     pub assume_yes: bool,
     pub dry_run: bool,
+    /// Override for retained/response reads (`--timeout`), in seconds.
+    pub timeout: Option<u64>,
+    /// Override for the network-map scan (`--map-timeout`), in seconds.
+    pub map_timeout: Option<u64>,
 }
 
 impl Ctx {
@@ -48,9 +54,14 @@ impl Ctx {
         MqttClient::connect(&self.cfg.broker, &self.cfg.base_topic)
     }
 
-    /// Default timeout for a retained/response read.
+    /// Default timeout for a retained/response read (overridable with `--timeout`).
     pub fn read_timeout(&self) -> Duration {
-        Duration::from_secs(8)
+        Duration::from_secs(self.timeout.unwrap_or(8))
+    }
+
+    /// Timeout for a network-map scan (overridable with `--map-timeout`).
+    pub fn map_timeout(&self) -> Duration {
+        Duration::from_secs(self.map_timeout.unwrap_or(75))
     }
 
     /// Render a value using the context's format and options.

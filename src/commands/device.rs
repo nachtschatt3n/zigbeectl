@@ -16,8 +16,9 @@
 
 //! `device` subcommands: list / show / rename / remove / stale.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::time::Duration;
 
 use super::Ctx;
 use crate::guards;
@@ -144,7 +145,7 @@ pub fn stale(ctx: &Ctx, days: f64) -> Result<()> {
     let mesh = if need_map {
         ctx.note("bridge/devices lacks last_seen; fetching network map for lastSeen…");
         ctx.mqtt()
-            .and_then(|m| super::bridge::fetch_mesh(&m, false, std::time::Duration::from_secs(75)))
+            .and_then(|m| super::bridge::fetch_mesh(&m, false, ctx.map_timeout()))
             .ok()
     } else {
         None
@@ -198,6 +199,115 @@ pub fn stale(ctx: &Ctx, days: f64) -> Result<()> {
             "last_seen_source",
         ],
     )
+}
+
+/// Read a device's live retained state (`zigbee2mqtt/<friendly_name>`).
+pub fn state(ctx: &Ctx, name: &str) -> Result<()> {
+    let mqtt = ctx.mqtt()?;
+    match mqtt.read_retained(name, ctx.read_timeout()) {
+        Ok(v) => ctx.render(&v, &[]),
+        Err(e) => bail!(
+            "{e}\nNo retained state on zigbee2mqtt/{name}. Z2M only retains device state when \
+             `retain: true` is set (globally or per-device) — it is off by default, so a sleepy \
+             sensor that hasn't reported recently has no retained message. Enable retain, or use \
+             `zigbeectl device availability {name:?}` / `zigbeectl events` to watch live."
+        ),
+    }
+}
+
+/// Read a device's availability (`zigbee2mqtt/<friendly_name>/availability`).
+pub fn availability(ctx: &Ctx, name: &str) -> Result<()> {
+    let mqtt = ctx.mqtt()?;
+    let v = mqtt.read_retained(&format!("{name}/availability"), ctx.read_timeout())?;
+    ctx.render(&v, &[])
+}
+
+/// Re-run the device interview (non-destructive; try this before `db inject`).
+pub fn interview(ctx: &Ctx, id: &str) -> Result<()> {
+    request(
+        ctx,
+        "device/interview",
+        serde_json::json!({ "id": id }),
+        Duration::from_secs(60),
+    )
+}
+
+/// Re-run device configuration (bindings + reporting).
+pub fn configure(ctx: &Ctx, id: &str) -> Result<()> {
+    request(
+        ctx,
+        "device/configure",
+        serde_json::json!({ "id": id }),
+        Duration::from_secs(45),
+    )
+}
+
+/// Set per-device options from a JSON object string.
+pub fn options(ctx: &Ctx, id: &str, options_json: &str) -> Result<()> {
+    let options: Value = serde_json::from_str(options_json)
+        .with_context(|| format!("--options must be a JSON object, got {options_json:?}"))?;
+    request(
+        ctx,
+        "device/options",
+        serde_json::json!({ "id": id, "options": options }),
+        ctx.read_timeout(),
+    )
+}
+
+/// Bind clusters from one endpoint to another.
+pub fn bind(ctx: &Ctx, from: &str, to: &str, clusters: &[String], unbind: bool) -> Result<()> {
+    let mut payload = serde_json::json!({ "from": from, "to": to });
+    if !clusters.is_empty() {
+        payload["clusters"] = serde_json::json!(clusters);
+    }
+    let sub = if unbind {
+        "device/unbind"
+    } else {
+        "device/bind"
+    };
+    request(ctx, sub, payload, Duration::from_secs(30))
+}
+
+/// Check for or apply an OTA firmware update.
+pub fn ota(ctx: &Ctx, id: &str, apply: bool) -> Result<()> {
+    if apply
+        && !ctx.dry_run
+        && !guards::confirm(
+            &format!(
+                "Start OTA firmware update of {id:?}? This can take many minutes and must not be interrupted."
+            ),
+            ctx.assume_yes,
+        )?
+    {
+        bail!("aborted");
+    }
+    let sub = if apply {
+        "device/ota_update/update"
+    } else {
+        "device/ota_update/check"
+    };
+    let timeout = if apply {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(30)
+    };
+    request(ctx, sub, serde_json::json!({ "id": id }), timeout)
+}
+
+/// Shared request/response helper for `bridge/request/<sub>` → `bridge/response/<sub>`.
+fn request(ctx: &Ctx, sub: &str, payload: Value, timeout: Duration) -> Result<()> {
+    let req = format!("bridge/request/{sub}");
+    let resp = format!("bridge/response/{sub}");
+    if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would request {}/{req}: {payload}",
+            ctx.cfg.base_topic
+        ));
+        return Ok(());
+    }
+    let mqtt = ctx.mqtt()?;
+    let v = mqtt.request_response(&req, &payload, &resp, timeout)?;
+    ctx.render(&v, &[])
 }
 
 /// Extract `last_seen` as epoch millis, accepting either a numeric epoch or an

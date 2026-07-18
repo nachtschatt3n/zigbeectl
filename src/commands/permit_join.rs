@@ -22,12 +22,17 @@ use serde_json::json;
 use super::Ctx;
 use crate::guards;
 
-pub fn open(ctx: &Ctx, time: u16) -> Result<()> {
+pub fn open(ctx: &Ctx, time: u16, watch: bool) -> Result<()> {
     let payload = guards::permit_join_open_payload(time);
     if ctx.dry_run {
         ctx.note(&format!(
-            "[dry-run] would publish to {}/bridge/request/permit_join: {payload}",
-            ctx.cfg.base_topic
+            "[dry-run] would publish to {}/bridge/request/permit_join: {payload}{}",
+            ctx.cfg.base_topic,
+            if watch {
+                " (then watch bridge/event)"
+            } else {
+                ""
+            }
         ));
         return Ok(());
     }
@@ -44,6 +49,13 @@ pub fn open(ctx: &Ctx, time: u16) -> Result<()> {
     ctx.note(&format!(
         "permit_join OPEN for {time}s — remember to `zigbeectl permit-join close` when done."
     ));
+
+    if watch {
+        // Stream join/interview events for the duration of the window.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(time as u64);
+        super::events::stream(ctx, &mqtt, Some(deadline))?;
+        ctx.note("pairing window elapsed; run `zigbeectl permit-join close` if not auto-closed.");
+    }
     Ok(())
 }
 

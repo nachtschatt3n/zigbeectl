@@ -56,7 +56,8 @@ fn check(name: &str, status: Status, detail: impl Into<String>) -> Value {
     json!({ "check": name, "status": status.as_str(), "detail": detail.into() })
 }
 
-pub fn run(ctx: &Ctx, quick: bool) -> Result<()> {
+/// Returns a process exit code: 0 = all clear, 1 = at least one FAIL.
+pub fn run(ctx: &Ctx, quick: bool) -> Result<i32> {
     let mut checks: Vec<Value> = Vec::new();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -225,7 +226,7 @@ pub fn run(ctx: &Ctx, quick: bool) -> Result<()> {
         } else {
             match ctx
                 .mqtt()
-                .and_then(|m| bridge::fetch_mesh(&m, true, Duration::from_secs(75)))
+                .and_then(|m| bridge::fetch_mesh(&m, true, ctx.map_timeout()))
             {
                 Ok(mesh) => match bridge::mesh_node(&mesh, ieee) {
                     Some(node) => {
@@ -260,23 +261,24 @@ pub fn run(ctx: &Ctx, quick: bool) -> Result<()> {
         }
     }
 
+    let fails = checks.iter().filter(|c| c["status"] == "FAIL").count();
+    let warns = checks.iter().filter(|c| c["status"] == "WARN").count();
+
     // Summary (only in table mode; machine formats get the raw array).
     if matches!(ctx.format, crate::output::OutputFormat::Table) {
-        let fails = checks.iter().filter(|c| c["status"] == "FAIL").count();
-        let warns = checks.iter().filter(|c| c["status"] == "WARN").count();
         ctx.render(
             &Value::Array(checks.clone()),
             &["check", "status", "detail"],
         )?;
         println!();
         println!(
-            "summary: {} checks, {} FAIL, {} WARN",
+            "summary: {} checks, {fails} FAIL, {warns} WARN",
             checks.len(),
-            fails,
-            warns
         );
-        Ok(())
     } else {
-        ctx.render(&Value::Array(checks), &["check", "status", "detail"])
+        ctx.render(&Value::Array(checks), &["check", "status", "detail"])?;
     }
+
+    // Exit code so `health` is usable in cron/monitoring: 1 on any FAIL.
+    Ok(if fails > 0 { 1 } else { 0 })
 }

@@ -155,12 +155,14 @@ pub fn print_table(value: &Value, opts: &RenderOpts, default_columns: &[&str]) -
         return false;
     }
 
-    let mut widths: Vec<usize> = columns.iter().map(|c| c.len()).collect();
+    // Widths in character counts (Rust's `{:width$}` pads by chars, not bytes),
+    // so multi-byte friendly names stay aligned.
+    let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
     let mut table: Vec<Vec<String>> = Vec::with_capacity(rows.len());
     for row in &rows {
         let cells: Vec<String> = columns.iter().map(|c| field_string(row, c)).collect();
         for (i, cell) in cells.iter().enumerate() {
-            widths[i] = widths[i].max(cell.len());
+            widths[i] = widths[i].max(cell.chars().count());
         }
         table.push(cells);
     }

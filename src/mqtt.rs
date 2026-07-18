@@ -176,8 +176,9 @@ impl MqttClient {
         self.client
             .subscribe(&resp_topic, QoS::AtLeastOnce)
             .with_context(|| format!("subscribing to {resp_topic}"))?;
-        // Small settle so the SUBSCRIBE is registered before we publish.
-        std::thread::sleep(Duration::from_millis(150));
+        // No sleep needed: SUBSCRIBE and PUBLISH are written to the same TCP
+        // connection in FIFO order, so the broker registers the subscription
+        // before it ever sees the request.
         self.publish_json(req_sub, payload)?;
         let msg = self.wait_for_topic(&resp_topic, timeout)?;
         parse_payload(&msg.payload)

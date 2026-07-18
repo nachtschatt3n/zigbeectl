@@ -94,31 +94,51 @@ zigbeectl device show "Kitchen Sensor"     # one device by name or IEEE
 zigbeectl device rename 0x00124b00 "Porch"
 zigbeectl device remove 0x00124b00         # soft remove (recommended)
 zigbeectl device remove 0x00124b00 --force # guarded: runs the 3-step pre-flight
-zigbeectl device stale --days 5            # devices not seen in 5 days
+zigbeectl device stale --days 5            # devices not seen in 5 days (uses network map)
+zigbeectl device state "Porch Sensor"      # live retained values (needs Z2M retain:true)
+zigbeectl device availability "Porch"      # online/offline
+zigbeectl device interview 0x00124b00      # re-interview (try before `db inject`)
+zigbeectl device configure 0x00124b00      # re-run bindings + reporting
+zigbeectl device options 0x00124b00 '{"retain":true}'
+zigbeectl device bind SwitchA LampB --cluster genOnOff
+zigbeectl device ota check 0x00124b00      # firmware; `ota update` is guarded
 ```
 
 ### permit-join — control pairing
 ```bash
 zigbeectl permit-join status
-zigbeectl permit-join open --time 120      # guarded + confirmed
-zigbeectl permit-join close                # always sends {"time":0}
+zigbeectl permit-join open --time 120 --watch  # guarded; streams join/interview events
+zigbeectl permit-join close                    # always sends {"time":0}
+zigbeectl events                               # watch bridge/event live (any time)
 ```
 
 ### bridge — query the Z2M bridge
 ```bash
 zigbeectl bridge info
 zigbeectl bridge state
-zigbeectl bridge health
-zigbeectl bridge map --routes              # request/response, 30–60s
+zigbeectl bridge health                    # retained per-device message stats
+zigbeectl bridge health-check              # deterministic self-test (always responds)
+zigbeectl bridge map --routes              # node summary table (raw via -o json), 30–60s
+zigbeectl bridge restart                   # guarded: restart the Z2M process
 ```
 
 ### coordinator / router — SLZB hardware
 ```bash
-zigbeectl coordinator status               # HTTP + serial reachability + bridge/info
+zigbeectl coordinator status               # HTTP + serial reachability + bridge/info + device info
 zigbeectl coordinator ping
+zigbeectl coordinator backup               # NV backup before risky surgery
 zigbeectl router status                    # judged by device row, not availability
 zigbeectl router restart-radio             # guarded "Zigbee Restart" (radio-only)
 zigbeectl router reconnect                 # guarded "Router Reconnect"
+```
+
+### group — Zigbee groups
+```bash
+zigbeectl group list
+zigbeectl group create "Living Room" --id 5
+zigbeectl group add-member "Living Room" "Corner Lamp"
+zigbeectl group remove-member "Living Room" "Corner Lamp"
+zigbeectl group remove "Living Room"
 ```
 
 > The SLZB `/api2` control codes are taken from SMLIGHT's own [`pysmlight`](https://github.com/smlight-tech/pysmlight) library (`action=4` + `cmd=3` reboot / `cmd=1` radio-restart / `cmd=0` router-reconnect). The destructive commands — `cmd=2` bootloader/Flash-Mode, `cmd=9` factory reset, `cmd=11` IEEE write — are **not representable** by the CLI (see [Safety & guards](#safety--guards)). `ping`/`status` use the side-effect-free `GET /ha_info`, never `/api2`.
@@ -148,7 +168,17 @@ zigbeectl ghost-scan                       # find orphan rows vs physical SLZBs
 `health` judges router mesh membership from the **network map** (links + `failed`
 + `lastSeen`), not from `ethernet`/availability — so a router that answers HTTP
 but has silently dropped out of the mesh is caught (a real failure mode: a router
-can be out of the mesh for weeks while still on the LAN).
+can be out of the mesh for weeks while still on the LAN). It **exits non-zero when
+any check FAILs**, so it drops straight into cron/monitoring:
+
+```bash
+zigbeectl health --quick || notify "zigbee mesh degraded"
+```
+
+Global flags: `-o/--output {table,json,csv,raw,llm}`, `--broker`, `--base-topic`,
+`--columns`, `--sort-by`, `--filter`, `--filter-regex`, `--timeout`,
+`--map-timeout`, `--dry-run`, `--yes`. Config: `zigbeectl config {init,show,path,edit}`
+or `zigbeectl config set broker.host 10.0.0.5`.
 
 ## Safety & guards
 

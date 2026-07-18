@@ -115,24 +115,105 @@ pub fn devices(ctx: &Ctx) -> Result<()> {
     device::list(ctx)
 }
 
-/// Request a raw network map and print the response. This is a request/response
-/// round-trip and can take 30–60s on a busy mesh.
+/// Request a network map. In table mode, render a per-node summary (neighbor
+/// links, `failed`, lastSeen age); in machine formats, emit the `{nodes, links}`
+/// value. A request/response round-trip that can take 30–60s on a busy mesh.
 pub fn map(ctx: &Ctx, routes: bool) -> Result<()> {
-    let payload = guards::networkmap_payload(routes);
     if ctx.dry_run {
         ctx.note(&format!(
-            "[dry-run] would request {}/bridge/request/networkmap: {payload}",
-            ctx.cfg.base_topic
+            "[dry-run] would request {}/bridge/request/networkmap: {}",
+            ctx.cfg.base_topic,
+            guards::networkmap_payload(routes)
         ));
         return Ok(());
     }
     let mqtt = ctx.mqtt()?;
     ctx.note("requesting network map (this can take 30–60s)…");
+    let mesh = fetch_mesh(&mqtt, routes, ctx.map_timeout())?;
+
+    if !matches!(ctx.format, crate::output::OutputFormat::Table) {
+        return ctx.render(&mesh, &[]);
+    }
+
+    // Table summary, one row per node.
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let empty = Vec::new();
+    let nodes = mesh
+        .get("nodes")
+        .and_then(|n| n.as_array())
+        .unwrap_or(&empty);
+    let mut rows: Vec<Value> = nodes
+        .iter()
+        .map(|n| {
+            let ieee = n.get("ieeeAddr").and_then(|v| v.as_str()).unwrap_or("");
+            let failed = node_failed(n);
+            let age = node_last_seen(n)
+                .map(|ms| format!("{:.1}d", (now_ms - ms) as f64 / 86_400_000.0))
+                .unwrap_or_else(|| "-".into());
+            serde_json::json!({
+                "friendly_name": n.get("friendlyName").and_then(|v| v.as_str()).unwrap_or(""),
+                "ieee_address": ieee,
+                "type": n.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                "links": mesh_link_count(&mesh, ieee),
+                "failed": if failed.is_empty() { String::new() } else { failed.join(",") },
+                "last_seen": age,
+            })
+        })
+        .collect();
+    // Coordinator first, then routers, then the rest — each by descending links.
+    rows.sort_by(|a, b| {
+        let rank = |t: &Value| match t["type"].as_str() {
+            Some("Coordinator") => 0,
+            Some("Router") => 1,
+            _ => 2,
+        };
+        rank(a).cmp(&rank(b)).then(
+            b["links"]
+                .as_i64()
+                .unwrap_or(0)
+                .cmp(&a["links"].as_i64().unwrap_or(0)),
+        )
+    });
+    ctx.render(
+        &Value::Array(rows),
+        &[
+            "friendly_name",
+            "ieee_address",
+            "type",
+            "links",
+            "failed",
+            "last_seen",
+        ],
+    )
+}
+
+/// Restart the Zigbee2MQTT process via the bridge (cleaner than a kubectl scale).
+pub fn restart(ctx: &Ctx) -> Result<()> {
+    if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would publish to {}/bridge/request/restart",
+            ctx.cfg.base_topic
+        ));
+        return Ok(());
+    }
+    if !guards::confirm("Restart Zigbee2MQTT now?", ctx.assume_yes)? {
+        anyhow::bail!("aborted");
+    }
+    let mqtt = ctx.mqtt()?;
+    mqtt.publish_json("bridge/request/restart", &serde_json::json!({}))?;
+    ctx.note("restart requested");
+    Ok(())
+}
+
+/// Deterministic self-test via `bridge/request/health_check` (unlike the retained
+/// `bridge/health`, this always responds).
+pub fn health_check(ctx: &Ctx) -> Result<()> {
+    let mqtt = ctx.mqtt()?;
     let v = mqtt.request_response(
-        "bridge/request/networkmap",
-        &payload,
-        "bridge/response/networkmap",
-        Duration::from_secs(90),
+        "bridge/request/health_check",
+        &serde_json::json!({}),
+        "bridge/response/health_check",
+        ctx.read_timeout(),
     )?;
     ctx.render(&v, &[])
 }

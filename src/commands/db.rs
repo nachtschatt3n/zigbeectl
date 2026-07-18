@@ -109,7 +109,7 @@ pub fn inject(ctx: &Ctx, ieee: &str, model: &str) -> Result<()> {
 
     // Emit the exact, filled-in recovery sequence (SOP §4d) for the operator.
     let patch = build_patch_js(ieee, model);
-    println!("{}", guided_inject_script(ns, z2m, &backup, &patch));
+    println!("{}", guided_inject_script(ns, z2m, ieee, &patch));
     ctx.note(
         "\nReview the sequence above, then run it. zigbeectl will not auto-run the \
          scale-to-0 + edit on your live mesh. See docs/sops/zigbee2mqtt.md §4d.",
@@ -131,17 +131,42 @@ pub fn rollback(ctx: &Ctx, backup: &str) -> Result<()> {
     Ok(())
 }
 
-fn guided_inject_script(ns: &str, z2m: &str, backup: &str, patch: &str) -> String {
+/// The one-shot edit-pod manifest (mounts the Z2M data PVC as root).
+fn edit_pod_manifest(ns: &str) -> String {
     format!(
-        "# --- DB injection (SOP §4d) — snapshot /data/{backup} already taken ---\n\
+        "cat <<'YAML' | kubectl apply -f -\n\
+         apiVersion: v1\n\
+         kind: Pod\n\
+         metadata: {{ name: z2m-db-fix, namespace: {ns} }}\n\
+         spec:\n\
+         \x20 restartPolicy: Never\n\
+         \x20 containers:\n\
+         \x20   - name: edit\n\
+         \x20     image: ghcr.io/koenkk/zigbee2mqtt:latest\n\
+         \x20     command: [\"sh\",\"-c\",\"sleep 600\"]\n\
+         \x20     volumeMounts: [{{ name: data, mountPath: /data }}]\n\
+         \x20     securityContext: {{ runAsUser: 0 }}\n\
+         \x20 volumes:\n\
+         \x20   - name: data\n\
+         \x20     persistentVolumeClaim: {{ claimName: zigbee2mqtt-data }}\n\
+         YAML\n\
+         kubectl -n {ns} wait --for=condition=Ready pod/z2m-db-fix --timeout=120s"
+    )
+}
+
+fn guided_inject_script(ns: &str, z2m: &str, ieee: &str, patch: &str) -> String {
+    format!(
+        "# --- DB injection (SOP §4d) — snapshot already taken ---\n\
          kubectl -n {ns} scale deploy/{z2m} --replicas=0\n\
-         # (apply a one-shot edit pod mounting the zigbee2mqtt-data PVC, then:)\n\
+         kubectl -n {ns} wait --for=delete pod -l app.kubernetes.io/name={z2m} --timeout=120s\n\
+         {pod}\n\
          cat > /tmp/z2m-db-fix.js <<'JS'\n{patch}JS\n\
          kubectl -n {ns} cp /tmp/z2m-db-fix.js {ns}/z2m-db-fix:/tmp/fix.js\n\
          kubectl -n {ns} exec z2m-db-fix -- node /tmp/fix.js\n\
          kubectl -n {ns} delete pod z2m-db-fix --wait=false\n\
          kubectl -n {ns} scale deploy/{z2m} --replicas=1\n\
-         # verify: zigbeectl device show {backup}  (then bridge map)"
+         # verify: zigbeectl device show {ieee}   (then: zigbeectl bridge map)",
+        pod = edit_pod_manifest(ns)
     )
 }
 
@@ -149,10 +174,12 @@ fn guided_rollback_script(ns: &str, z2m: &str, backup: &str) -> String {
     format!(
         "# --- DB rollback (SOP §11) ---\n\
          kubectl -n {ns} scale deploy/{z2m} --replicas=0\n\
-         # (apply the one-shot edit pod, then:)\n\
+         kubectl -n {ns} wait --for=delete pod -l app.kubernetes.io/name={z2m} --timeout=120s\n\
+         {pod}\n\
          kubectl -n {ns} exec z2m-db-fix -- cp /data/{backup} /data/database.db\n\
          kubectl -n {ns} delete pod z2m-db-fix --wait=false\n\
-         kubectl -n {ns} scale deploy/{z2m} --replicas=1"
+         kubectl -n {ns} scale deploy/{z2m} --replicas=1",
+        pod = edit_pod_manifest(ns)
     )
 }
 
@@ -170,15 +197,22 @@ mod tests {
     }
 
     #[test]
-    fn inject_script_has_snapshot_and_scale() {
-        let s = guided_inject_script(
-            "home-automation",
-            "zigbee2mqtt",
-            "database.db.bak-x",
-            "JS\n",
-        );
+    fn inject_script_is_runnable_and_verifies_by_ieee() {
+        let s = guided_inject_script("home-automation", "zigbee2mqtt", "0xdeadbeef", "JS\n");
         assert!(s.contains("scale deploy/zigbee2mqtt --replicas=0"));
         assert!(s.contains("scale deploy/zigbee2mqtt --replicas=1"));
-        assert!(s.contains("database.db.bak-x"));
+        // The edit pod is actually created, not just referenced in a comment.
+        assert!(s.contains("kubectl apply -f -"));
+        assert!(s.contains("name: z2m-db-fix"));
+        assert!(s.contains("claimName: zigbee2mqtt-data"));
+        // Verify line uses the IEEE, not a backup filename.
+        assert!(s.contains("device show 0xdeadbeef"));
+    }
+
+    #[test]
+    fn rollback_script_creates_edit_pod() {
+        let s = guided_rollback_script("home-automation", "zigbee2mqtt", "database.db.bak-x");
+        assert!(s.contains("kubectl apply -f -"));
+        assert!(s.contains("cp /data/database.db.bak-x /data/database.db"));
     }
 }

@@ -105,6 +105,14 @@ struct Cli {
     #[arg(long, global = true)]
     dry_run: bool,
 
+    /// Override the MQTT read/response timeout (seconds).
+    #[arg(long, global = true)]
+    timeout: Option<u64>,
+
+    /// Override the network-map scan timeout (seconds).
+    #[arg(long, global = true)]
+    map_timeout: Option<u64>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -208,6 +216,20 @@ enum Command {
         quick: bool,
     },
 
+    /// Manage Zigbee groups.
+    #[command(
+        subcommand,
+        long_about = "List and manage Zigbee groups (bridge/groups + bridge/request/group/*).",
+        after_help = "EXAMPLES:\n  zigbeectl group list\n  zigbeectl group create \"Living Room\" --id 5\n  zigbeectl group add-member \"Living Room\" \"Corner Lamp\"\n  zigbeectl group remove \"Living Room\""
+    )]
+    Group(GroupCmd),
+
+    /// Watch bridge/event live (joins/interviews/leaves) — great while pairing.
+    #[command(
+        after_help = "EXAMPLES:\n  zigbeectl events\n  zigbeectl permit-join open --time 120 --watch"
+    )]
+    Events,
+
     /// Detect ghost devices by comparing SLZB responders to bridge/devices.
     #[command(name = "ghost-scan", after_help = "EXAMPLES:\n  zigbeectl ghost-scan")]
     GhostScan,
@@ -221,6 +243,26 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum GroupCmd {
+    /// List groups.
+    List,
+    /// Create a group.
+    Create {
+        name: String,
+        #[arg(long)]
+        id: Option<u32>,
+    },
+    /// Remove a group.
+    Remove { group: String },
+    /// Rename a group.
+    Rename { from: String, to: String },
+    /// Add a device to a group.
+    AddMember { group: String, device: String },
+    /// Remove a device from a group.
+    RemoveMember { group: String, device: String },
+}
+
+#[derive(Subcommand)]
 enum ConfigCmd {
     /// Write a starter config to the user config path (won't overwrite).
     Init,
@@ -228,16 +270,52 @@ enum ConfigCmd {
     Show,
     /// Print the config file paths zigbeectl reads.
     Path,
+    /// Set a dotted key in the user config (e.g. broker.host 10.0.0.5).
+    Set { key: String, value: String },
+    /// Open the user config in $EDITOR.
+    Edit,
 }
 
 #[derive(Subcommand)]
 enum DeviceCmd {
     /// List all devices.
     List,
-    /// Show one device by IEEE address or friendly name.
+    /// Show one device's bridge metadata by IEEE or friendly name.
     Show { id: String },
+    /// Show a device's live retained state (battery, temperature, …).
+    State { name: String },
+    /// Show a device's availability (online/offline).
+    Availability { name: String },
     /// Rename a device.
     Rename { from: String, to: String },
+    /// Re-run the interview (non-destructive; try before `db inject`).
+    Interview { id: String },
+    /// Re-run device configuration (bindings + reporting).
+    Configure { id: String },
+    /// Set per-device options from a JSON object.
+    Options {
+        id: String,
+        /// JSON object, e.g. '{"retain":true,"debounce":1}'.
+        json: String,
+    },
+    /// Bind clusters from one device/endpoint to another.
+    Bind {
+        from: String,
+        to: String,
+        /// Cluster to bind (repeatable); omit for all.
+        #[arg(long = "cluster")]
+        clusters: Vec<String>,
+    },
+    /// Unbind clusters between two devices/endpoints.
+    Unbind {
+        from: String,
+        to: String,
+        #[arg(long = "cluster")]
+        clusters: Vec<String>,
+    },
+    /// OTA firmware: check for or apply an update.
+    #[command(subcommand)]
+    Ota(DeviceOtaCmd),
     /// Remove a device (soft by default).
     Remove {
         id: String,
@@ -253,11 +331,22 @@ enum DeviceCmd {
 }
 
 #[derive(Subcommand)]
+enum DeviceOtaCmd {
+    /// Check whether an update is available.
+    Check { id: String },
+    /// Apply the update (guarded; slow — do not interrupt).
+    Update { id: String },
+}
+
+#[derive(Subcommand)]
 enum PermitJoinCmd {
     /// Open the pairing window (guarded).
     Open {
         #[arg(long, default_value_t = 254)]
         time: u16,
+        /// Stream join/interview events for the duration of the window.
+        #[arg(long)]
+        watch: bool,
     },
     /// Close the pairing window.
     Close,
@@ -271,24 +360,30 @@ enum BridgeCmd {
     Info,
     /// bridge/state.
     State,
-    /// bridge/health.
+    /// bridge/health (retained per-device stats).
     Health,
+    /// Deterministic self-test (bridge/request/health_check).
+    HealthCheck,
     /// bridge/devices (alias of `device list`).
     Devices,
-    /// Request a network map.
+    /// Network map — node summary (table) or {nodes,links} (json/raw).
     Map {
         /// Include routing tables.
         #[arg(long)]
         routes: bool,
     },
+    /// Restart the Zigbee2MQTT process (guarded).
+    Restart,
 }
 
 #[derive(Subcommand)]
 enum CoordinatorCmd {
     /// HTTP + serial + bridge/info.coordinator status.
     Status,
-    /// Liveness probe (/api2 ok).
+    /// Liveness probe (GET /ha_info).
     Ping,
+    /// Create a coordinator NV backup (before risky surgery).
+    Backup,
     /// Full device reboot (guarded).
     Reboot,
 }
@@ -337,6 +432,8 @@ fn build_ctx(cli: &Cli) -> Result<Ctx> {
         render,
         assume_yes: cli.r#yes,
         dry_run: cli.dry_run,
+        timeout: cli.timeout,
+        map_timeout: cli.map_timeout,
     })
 }
 
@@ -352,6 +449,8 @@ fn run() -> Result<()> {
         }
         Command::Config(ConfigCmd::Init) => return config_init(),
         Command::Config(ConfigCmd::Path) => return config_path_cmd(),
+        Command::Config(ConfigCmd::Set { key, value }) => return config_set(key, value),
+        Command::Config(ConfigCmd::Edit) => return config_edit(),
         _ => {}
     }
 
@@ -364,13 +463,26 @@ fn run() -> Result<()> {
         Command::Device(cmd) => match cmd {
             DeviceCmd::List => commands::device::list(&ctx),
             DeviceCmd::Show { id } => commands::device::show(&ctx, id),
+            DeviceCmd::State { name } => commands::device::state(&ctx, name),
+            DeviceCmd::Availability { name } => commands::device::availability(&ctx, name),
             DeviceCmd::Rename { from, to } => commands::device::rename(&ctx, from, to),
+            DeviceCmd::Interview { id } => commands::device::interview(&ctx, id),
+            DeviceCmd::Configure { id } => commands::device::configure(&ctx, id),
+            DeviceCmd::Options { id, json } => commands::device::options(&ctx, id, json),
+            DeviceCmd::Bind { from, to, clusters } => {
+                commands::device::bind(&ctx, from, to, clusters, false)
+            }
+            DeviceCmd::Unbind { from, to, clusters } => {
+                commands::device::bind(&ctx, from, to, clusters, true)
+            }
+            DeviceCmd::Ota(DeviceOtaCmd::Check { id }) => commands::device::ota(&ctx, id, false),
+            DeviceCmd::Ota(DeviceOtaCmd::Update { id }) => commands::device::ota(&ctx, id, true),
             DeviceCmd::Remove { id, force } => commands::device::remove(&ctx, id, *force),
             DeviceCmd::Stale { days } => commands::device::stale(&ctx, *days),
         },
 
         Command::PermitJoin(cmd) => match cmd {
-            PermitJoinCmd::Open { time } => commands::permit_join::open(&ctx, *time),
+            PermitJoinCmd::Open { time, watch } => commands::permit_join::open(&ctx, *time, *watch),
             PermitJoinCmd::Close => commands::permit_join::close(&ctx),
             PermitJoinCmd::Status => commands::permit_join::status(&ctx),
         },
@@ -379,13 +491,16 @@ fn run() -> Result<()> {
             BridgeCmd::Info => commands::bridge::info(&ctx),
             BridgeCmd::State => commands::bridge::state(&ctx),
             BridgeCmd::Health => commands::bridge::health(&ctx),
+            BridgeCmd::HealthCheck => commands::bridge::health_check(&ctx),
             BridgeCmd::Devices => commands::bridge::devices(&ctx),
             BridgeCmd::Map { routes } => commands::bridge::map(&ctx, *routes),
+            BridgeCmd::Restart => commands::bridge::restart(&ctx),
         },
 
         Command::Coordinator(cmd) => match cmd {
             CoordinatorCmd::Status => commands::coordinator::status(&ctx),
             CoordinatorCmd::Ping => commands::coordinator::ping(&ctx),
+            CoordinatorCmd::Backup => commands::coordinator::backup(&ctx),
             CoordinatorCmd::Reboot => commands::coordinator::reboot(&ctx),
         },
 
@@ -401,6 +516,21 @@ fn run() -> Result<()> {
             DbCmd::Inject { ieee, model } => commands::db::inject(&ctx, ieee, model),
             DbCmd::Rollback { backup } => commands::db::rollback(&ctx, backup),
         },
+
+        Command::Group(cmd) => match cmd {
+            GroupCmd::List => commands::group::list(&ctx),
+            GroupCmd::Create { name, id } => commands::group::create(&ctx, name, *id),
+            GroupCmd::Remove { group } => commands::group::remove(&ctx, group),
+            GroupCmd::Rename { from, to } => commands::group::rename(&ctx, from, to),
+            GroupCmd::AddMember { group, device } => {
+                commands::group::add_member(&ctx, group, device)
+            }
+            GroupCmd::RemoveMember { group, device } => {
+                commands::group::remove_member(&ctx, group, device)
+            }
+        },
+
+        Command::Events => commands::events::run(&ctx),
 
         Command::Logs {
             follow,
@@ -425,7 +555,15 @@ fn run() -> Result<()> {
             )
         }
 
-        Command::Health { quick } => commands::health::run(&ctx, *quick),
+        Command::Health { quick } => {
+            let code = commands::health::run(&ctx, *quick)?;
+            if code != 0 {
+                use std::io::Write;
+                std::io::stdout().flush().ok();
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Command::GhostScan => commands::ghost_scan(&ctx),
         Command::Completion { .. } => unreachable!("handled above"),
     }
@@ -458,6 +596,32 @@ fn config_path_cmd() -> Result<()> {
         "local: {}",
         config::config_path(Scope::Local, &cwd)?.display()
     );
+    Ok(())
+}
+
+fn config_set(key: &str, value: &str) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mut cfg = config::load_scope(Scope::User, &cwd)?;
+    config::set_key(&mut cfg, key, value)?;
+    let path = config::save(Scope::User, &cfg, &cwd)?;
+    println!("set {key} in {}", path.display());
+    Ok(())
+}
+
+fn config_edit() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let path = config::config_path(Scope::User, &cwd)?;
+    if !path.exists() {
+        std::fs::write(&path, config::EXAMPLE_CONFIG).ok();
+    }
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
+    let status = std::process::Command::new(&editor)
+        .arg(&path)
+        .status()
+        .with_context(|| format!("launching editor {editor:?}"))?;
+    if !status.success() {
+        anyhow::bail!("editor exited with a non-zero status");
+    }
     Ok(())
 }
 

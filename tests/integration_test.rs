@@ -49,6 +49,8 @@ fn every_group_help_renders() {
         "coordinator",
         "router",
         "db",
+        "group",
+        "events",
         "logs",
         "health",
         "config",
@@ -60,6 +62,78 @@ fn every_group_help_renders() {
             .success()
             .stdout(predicate::str::contains("Usage"));
     }
+}
+
+#[test]
+fn new_device_subcommands_exist() {
+    for sub in [
+        "state",
+        "availability",
+        "interview",
+        "configure",
+        "bind",
+        "ota",
+    ] {
+        zctl()
+            .args(["device", sub, "--help"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Usage"));
+    }
+}
+
+#[test]
+fn config_set_writes_key() {
+    let dir = tempdir().unwrap();
+    Command::cargo_bin("zigbeectl")
+        .unwrap()
+        .env("ZIGBEECTL_CONFIG_DIR", dir.path())
+        .args(["config", "set", "broker.host", "10.9.8.7"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("set broker.host"));
+    Command::cargo_bin("zigbeectl")
+        .unwrap()
+        .env("ZIGBEECTL_CONFIG_DIR", dir.path())
+        .args(["config", "show", "-o", "json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("10.9.8.7"));
+}
+
+#[test]
+fn health_help_documents_quick_and_exit() {
+    zctl()
+        .args(["health", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--quick"));
+}
+
+#[test]
+fn bind_dry_run_prints_payload() {
+    let dir = tempdir().unwrap();
+    Command::cargo_bin("zigbeectl")
+        .unwrap()
+        .env("ZIGBEECTL_CONFIG_DIR", dir.path())
+        .args(["config", "init"])
+        .assert()
+        .success();
+    Command::cargo_bin("zigbeectl")
+        .unwrap()
+        .env("ZIGBEECTL_CONFIG_DIR", dir.path())
+        .args([
+            "device",
+            "bind",
+            "SwitchA",
+            "LampB",
+            "--cluster",
+            "genOnOff",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("genOnOff"));
 }
 
 #[test]

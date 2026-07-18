@@ -24,7 +24,7 @@
 //! applies sensible defaults and any CLI-provided overrides, returning a fully
 //! populated [`Effective`] the rest of the program can use without `Option`s.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use dirs::config_dir;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -203,6 +203,11 @@ pub fn load(cwd: &Path) -> Result<Config> {
     Ok(merge(user, local))
 }
 
+/// Load a single scope's config (unmerged), defaulting to empty if absent.
+pub fn load_scope(scope: Scope, cwd: &Path) -> Result<Config> {
+    Ok(read_if_exists(&config_path(scope, cwd)?)?.unwrap_or_default())
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn save(scope: Scope, config: &Config, cwd: &Path) -> Result<PathBuf> {
     let path = config_path(scope, cwd)?;
@@ -282,9 +287,28 @@ pub fn resolve_config(merged: Config, overrides: &Overrides) -> Result<Effective
     })
 }
 
-/// Parse a `host` or `host:port` broker override string.
+/// Parse a broker override: `host`, `host:port`, `[ipv6]`, or `[ipv6]:port`.
+/// A bare IPv6 literal (multiple colons, no brackets) is treated as a host.
 pub fn parse_broker(raw: &str) -> Result<(String, Option<u16>)> {
     let raw = raw.trim();
+    // Bracketed IPv6: [addr] or [addr]:port
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("unterminated '[' in broker {raw:?}"))?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) if !p.is_empty() => Some(
+                p.parse()
+                    .with_context(|| format!("invalid broker port in {raw:?}"))?,
+            ),
+            _ => None,
+        };
+        return Ok((host.to_string(), port));
+    }
+    // Bare IPv6 literal (2+ colons) has no port.
+    if raw.matches(':').count() > 1 {
+        return Ok((raw.to_string(), None));
+    }
     match raw.rsplit_once(':') {
         Some((host, port)) if !host.is_empty() => {
             let port: u16 = port
@@ -294,6 +318,56 @@ pub fn parse_broker(raw: &str) -> Result<(String, Option<u16>)> {
         }
         _ => Ok((raw.to_string(), None)),
     }
+}
+
+/// Set a dotted config key on a [`Config`] (for `zigbeectl config set`).
+pub fn set_key(cfg: &mut Config, key: &str, value: &str) -> Result<()> {
+    let v = value.to_string();
+    let parse_port = |v: &str| -> Result<u16> {
+        v.parse()
+            .with_context(|| format!("expected a port number, got {v:?}"))
+    };
+    match key {
+        "broker.host" => cfg.broker.get_or_insert_with(Default::default).host = Some(v),
+        "broker.port" => {
+            cfg.broker.get_or_insert_with(Default::default).port = Some(parse_port(&v)?)
+        }
+        "broker.username" => cfg.broker.get_or_insert_with(Default::default).username = Some(v),
+        "broker.password" => cfg.broker.get_or_insert_with(Default::default).password = Some(v),
+        "base_topic" => cfg.base_topic = Some(v),
+        "coordinator.host" => cfg.coordinator.get_or_insert_with(Default::default).host = Some(v),
+        "coordinator.serial_port" => {
+            cfg.coordinator
+                .get_or_insert_with(Default::default)
+                .serial_port = Some(parse_port(&v)?)
+        }
+        "router.host" => cfg.router.get_or_insert_with(Default::default).host = Some(v),
+        "router.ieee" => cfg.router.get_or_insert_with(Default::default).ieee = Some(v),
+        "kube.namespace" => cfg.kube.get_or_insert_with(Default::default).namespace = Some(v),
+        "kube.mosquitto_deploy" => {
+            cfg.kube
+                .get_or_insert_with(Default::default)
+                .mosquitto_deploy = Some(v)
+        }
+        "kube.mosquitto_container" => {
+            cfg.kube
+                .get_or_insert_with(Default::default)
+                .mosquitto_container = Some(v)
+        }
+        "kube.z2m_deploy" => cfg.kube.get_or_insert_with(Default::default).z2m_deploy = Some(v),
+        "kube.use_mise" => {
+            cfg.kube.get_or_insert_with(Default::default).use_mise = Some(
+                v.parse()
+                    .with_context(|| format!("expected true/false, got {v:?}"))?,
+            )
+        }
+        other => bail!(
+            "unknown config key {other:?}. Known keys: broker.{{host,port,username,password}}, \
+             base_topic, coordinator.{{host,serial_port}}, router.{{host,ieee}}, \
+             kube.{{namespace,mosquitto_deploy,mosquitto_container,z2m_deploy,use_mise}}"
+        ),
+    }
+    Ok(())
 }
 
 fn read_if_exists(path: &Path) -> Result<Option<Config>> {
@@ -440,6 +514,40 @@ mod tests {
             ("mqtt.local".to_string(), None)
         );
         assert!(parse_broker("host:notaport").is_err());
+    }
+
+    #[test]
+    fn broker_override_handles_ipv6() {
+        // Bare IPv6 literal → host, no port.
+        assert_eq!(
+            parse_broker("fe80::1").unwrap(),
+            ("fe80::1".to_string(), None)
+        );
+        // Bracketed IPv6 with port.
+        assert_eq!(
+            parse_broker("[fe80::1]:1884").unwrap(),
+            ("fe80::1".to_string(), Some(1884))
+        );
+        // Bracketed IPv6 without port.
+        assert_eq!(parse_broker("[::1]").unwrap(), ("::1".to_string(), None));
+    }
+
+    #[test]
+    fn set_key_updates_fields_and_rejects_unknown() {
+        let mut cfg = Config::default();
+        set_key(&mut cfg, "broker.host", "10.0.0.9").unwrap();
+        set_key(&mut cfg, "broker.port", "1884").unwrap();
+        set_key(&mut cfg, "router.ieee", "0xdead").unwrap();
+        set_key(&mut cfg, "kube.use_mise", "false").unwrap();
+        assert_eq!(
+            cfg.broker.as_ref().unwrap().host.as_deref(),
+            Some("10.0.0.9")
+        );
+        assert_eq!(cfg.broker.as_ref().unwrap().port, Some(1884));
+        assert_eq!(cfg.router.as_ref().unwrap().ieee.as_deref(), Some("0xdead"));
+        assert_eq!(cfg.kube.as_ref().unwrap().use_mise, Some(false));
+        assert!(set_key(&mut cfg, "broker.port", "notaport").is_err());
+        assert!(set_key(&mut cfg, "bogus.key", "x").is_err());
     }
 
     #[test]

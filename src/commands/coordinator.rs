@@ -73,6 +73,27 @@ pub fn reboot(ctx: &Ctx) -> Result<()> {
     control(ctx, &coord.host, SlzbAction::Reboot, "coordinator")
 }
 
+/// Request a coordinator NV backup (`bridge/request/backup`). Take one before any
+/// risky DB/router surgery. The response carries the base64 backup.
+pub fn backup(ctx: &Ctx) -> Result<()> {
+    if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would request {}/bridge/request/backup",
+            ctx.cfg.base_topic
+        ));
+        return Ok(());
+    }
+    let mqtt = ctx.mqtt()?;
+    let v = mqtt.request_response(
+        "bridge/request/backup",
+        &json!({}),
+        "bridge/response/backup",
+        std::time::Duration::from_secs(30),
+    )?;
+    ctx.note("coordinator backup created (Z2M also writes /data/coordinator_backup.json)");
+    ctx.render(&v, &[])
+}
+
 /// Shared guarded control path for SLZB actions (used by coordinator + router).
 pub fn control(ctx: &Ctx, host: &str, action: SlzbAction, role: &str) -> Result<()> {
     if ctx.dry_run {
