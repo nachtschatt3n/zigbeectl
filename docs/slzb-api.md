@@ -19,7 +19,7 @@ Sources:
 | GET | `/ha_info` | Device info (model, firmware, MAC). Used by zigbeectl as the **liveness probe**. |
 | GET | `/ha_sensors` | Structured telemetry: `ethernet` (PoE link), `uptime` (ESP32 core seconds), `zb_temp` (radio temp), etc. |
 | GET | `/metrics` | Prometheus-format metrics (plaintext). |
-| GET | `/events` | **Server-Sent Events** live stream (device events). Not yet consumed by zigbeectl — candidate for a live SLZB source in `zigbeectl logs`. |
+| GET | `/events` (legacy) or `:81` (modern, ≥ v2.6.8.dev26) | **Server-Sent Events** live stream. Consumed by `zigbeectl logs -f --source coord,router`. Events include `LOG_STR` (plain log line), `WHTNW` (firmware info), `ZB_FW_*`, `REBOOT`, `EVENT_INET_STATE`; `: PING` comments are keepalives. zigbeectl auto-detects modern-then-legacy. |
 
 ## Control endpoint: `GET /api2`
 

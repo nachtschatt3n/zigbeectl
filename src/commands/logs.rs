@@ -20,8 +20,9 @@
 //! The record model + merge/filter/format are pure functions (unit-tested with
 //! synthetic streams). The transports are: `kubectl logs --timestamps` for Z2M
 //! and mosquitto history; MQTT `bridge/logging` for live Z2M lines under
-//! `--follow`; and SLZB `/ha_sensors` telemetry as a status header (a true SLZB
-//! log stream is a pending open item — its endpoint isn't mapped yet).
+//! `--follow`; and the SLZB `/events` SSE stream (`LOG_STR` + firmware/reboot
+//! events) for the `coord`/`router` sources under `--follow`. In non-follow mode
+//! the SLZB sources fall back to a one-shot `/ha_sensors` telemetry header.
 
 use anyhow::Result;
 use std::io::{BufRead, BufReader};
@@ -31,7 +32,7 @@ use std::time::{Duration, Instant};
 use super::Ctx;
 use crate::kube::{Kube, RealRunner, spawn_logs_follow};
 use crate::mqtt::parse_payload;
-use crate::slzb::SlzbClient;
+use crate::slzb::{SlzbClient, SseEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -274,6 +275,32 @@ fn slzb_status_record(source: &str, host: &str) -> LogRecord {
     }
 }
 
+/// Map an SLZB SSE event to a log record. `LOG_STR` is a plain log line; other
+/// events (firmware progress, reboot, …) are shown as `<EVENT> data`. Ping/empty
+/// events are dropped.
+pub fn sse_to_record(source: &str, ev: &SseEvent) -> Option<LogRecord> {
+    if ev.event.is_empty() && ev.data.trim().is_empty() {
+        return None;
+    }
+    let line = if ev.event == "LOG_STR" || ev.event.is_empty() {
+        ev.data.clone()
+    } else if ev.data.is_empty() {
+        format!("<{}>", ev.event)
+    } else {
+        format!("<{}> {}", ev.event, ev.data)
+    };
+    if line.trim().is_empty() {
+        return None;
+    }
+    let level = detect_level(&line);
+    Some(LogRecord {
+        ts: Some(chrono::Utc::now().timestamp_millis()),
+        source: source.to_string(),
+        level,
+        line,
+    })
+}
+
 /// Follow mode: fan-out one reader thread per source into a single channel and
 /// print in arrival order (global time-ordering isn't possible in a live tail).
 fn run_follow(
@@ -337,6 +364,30 @@ fn run_follow(
                 }
             });
         });
+    }
+
+    // SLZB SSE /events live streams (LOG_STR + firmware/reboot events).
+    let spawn_slzb = |source: &'static str, host: String| {
+        let txc = tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(client) = SlzbClient::new(&host) {
+                let _ = client.stream_events(|ev| {
+                    if let Some(rec) = sse_to_record(source, &ev) {
+                        let _ = txc.send(rec);
+                    }
+                });
+            }
+        });
+    };
+    if want("coord")
+        && let Some(coord) = &ctx.cfg.coordinator
+    {
+        spawn_slzb("coord", coord.host.clone());
+    }
+    if want("router")
+        && let Some(router) = &ctx.cfg.router
+    {
+        spawn_slzb("router", router.host.clone());
     }
     drop(tx);
 
@@ -456,6 +507,41 @@ mod tests {
             vec!["z2m", "mosquitto"]
         );
         assert!(wanted_sources(None).is_empty());
+    }
+
+    #[test]
+    fn sse_log_str_becomes_plain_line() {
+        let ev = SseEvent {
+            event: "LOG_STR".into(),
+            data: "WARN radio reset".into(),
+        };
+        let r = sse_to_record("coord", &ev).unwrap();
+        assert_eq!(r.source, "coord");
+        assert_eq!(r.line, "WARN radio reset");
+        assert_eq!(r.level, Some(Level::Warn));
+    }
+
+    #[test]
+    fn sse_other_event_is_tagged() {
+        let ev = SseEvent {
+            event: "ZB_FW_prgs".into(),
+            data: "42".into(),
+        };
+        assert_eq!(
+            sse_to_record("router", &ev).unwrap().line,
+            "<ZB_FW_prgs> 42"
+        );
+        // Empty/ping events are dropped.
+        assert!(
+            sse_to_record(
+                "coord",
+                &SseEvent {
+                    event: String::new(),
+                    data: String::new()
+                }
+            )
+            .is_none()
+        );
     }
 
     #[test]

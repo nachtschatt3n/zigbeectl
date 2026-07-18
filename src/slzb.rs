@@ -33,7 +33,7 @@
 //!
 //! [`ping`]: SlzbClient::ping
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -99,22 +99,109 @@ pub fn sensor_field<'a>(payload: &'a Value, key: &str) -> Option<&'a Value> {
     None
 }
 
+/// A Server-Sent Event from the SLZB `/events` stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    /// The `event:` name (e.g. `LOG_STR`, `ZB_FW_prgs`, `REBOOT`). May be empty.
+    pub event: String,
+    /// The `data:` payload (plain string for `LOG_STR`).
+    pub data: String,
+}
+
+/// Incremental SSE line parser: feed it lines, get an event on each blank-line
+/// dispatch. Pure and unit-tested. Ignores `:` comments (pings), `id:`, `retry:`.
+#[derive(Default)]
+pub struct SseParser {
+    event: String,
+    data: String,
+}
+
+impl SseParser {
+    pub fn push_line(&mut self, line: &str) -> Option<SseEvent> {
+        if line.is_empty() {
+            if self.event.is_empty() && self.data.is_empty() {
+                return None;
+            }
+            return Some(SseEvent {
+                event: std::mem::take(&mut self.event),
+                data: std::mem::take(&mut self.data),
+            });
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            self.event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+        None
+    }
+}
+
 pub struct SlzbClient {
+    host: String,
     base: String,
     http: reqwest::blocking::Client,
 }
 
 impl SlzbClient {
     pub fn new(host: &str) -> Result<Self> {
+        let host = host.trim_end_matches('/').to_string();
         let http = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(5))
             .connect_timeout(Duration::from_secs(3))
             .build()
             .context("building HTTP client")?;
         Ok(SlzbClient {
-            base: format!("http://{}", host.trim_end_matches('/')),
+            base: format!("http://{host}"),
+            host,
             http,
         })
+    }
+
+    /// Open the SLZB SSE event stream and call `on_event` for each event until the
+    /// connection closes. Tries the modern endpoint (`http://host:81`) first, then
+    /// the legacy one (`http://host/events`). Uses a client with no read timeout
+    /// since the stream is long-lived. Ping/comment lines are skipped.
+    pub fn stream_events(&self, mut on_event: impl FnMut(SseEvent)) -> Result<()> {
+        use std::io::{BufRead, BufReader};
+
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .context("building SSE client")?;
+
+        // Modern firmware serves SSE on :81; legacy on /events (port 80).
+        let urls = [
+            format!("http://{}:81", self.host),
+            format!("http://{}/events", self.host),
+        ];
+        let resp = urls
+            .iter()
+            .find_map(|u| {
+                client
+                    .get(u)
+                    .send()
+                    .ok()
+                    .filter(|r| r.status().is_success())
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "could not open an SSE stream on :81 or /events for {}",
+                    self.host
+                )
+            })?;
+
+        let reader = BufReader::new(resp);
+        let mut parser = SseParser::default();
+        for line in reader.lines() {
+            let line = line.context("reading SSE stream")?;
+            if let Some(ev) = parser.push_line(&line) {
+                on_event(ev);
+            }
+        }
+        Ok(())
     }
 
     /// `GET /ha_sensors` — structured telemetry (`ethernet`, `uptime`, `zb_temp`).
@@ -310,6 +397,30 @@ mod tests {
         let c = client_for(&server);
         c.control(SlzbAction::RouterReconnect).unwrap();
         m.assert();
+    }
+
+    #[test]
+    fn sse_parser_emits_on_blank_line() {
+        let mut p = SseParser::default();
+        assert_eq!(p.push_line("event: LOG_STR"), None);
+        assert_eq!(p.push_line("data: mesh joined device 0x1"), None);
+        let ev = p.push_line("").expect("event on blank line");
+        assert_eq!(ev.event, "LOG_STR");
+        assert_eq!(ev.data, "mesh joined device 0x1");
+        // Parser resets for the next event.
+        assert_eq!(p.push_line(""), None);
+    }
+
+    #[test]
+    fn sse_parser_ignores_comments_and_multiline_data() {
+        let mut p = SseParser::default();
+        assert_eq!(p.push_line(": ping"), None); // keepalive comment
+        assert_eq!(p.push_line("id: 7"), None); // ignored field
+        assert_eq!(p.push_line("data: line1"), None);
+        assert_eq!(p.push_line("data: line2"), None);
+        let ev = p.push_line("").unwrap();
+        assert_eq!(ev.event, ""); // no event: line → empty name
+        assert_eq!(ev.data, "line1\nline2");
     }
 
     #[test]

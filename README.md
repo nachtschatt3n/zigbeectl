@@ -152,10 +152,16 @@ zigbeectl db rollback database.db.bak-2026-07-14-preinj # emit §11 sequence
 
 ### logs — unified view
 ```bash
-zigbeectl logs --tail 50                   # merged, time-ordered
+zigbeectl logs --tail 50                   # merged, time-ordered (z2m + mosquitto)
 zigbeectl logs -f                          # live tail across all sources
+zigbeectl logs -f --source coord,router    # live SLZB /events SSE (LOG_STR, firmware, reboot)
 zigbeectl logs --source z2m,mosquitto --level warn
 ```
+
+Under `--follow`, `logs` streams the SLZB `/events` Server-Sent-Events feed for the
+`coord`/`router` sources (auto-detecting the modern `:81` vs legacy `/events`
+endpoint), alongside `kubectl logs` for z2m/mosquitto and MQTT `bridge/logging` for
+live Z2M lines — all merged into one timestamped, colour-coded stream.
 
 ### health / ghost-scan
 ```bash
@@ -192,9 +198,10 @@ zigbeectl enforces the operational rules from `docs/sops/zigbee2mqtt.md` **by co
 
 `--dry-run` shows exactly what any mutating command would send without sending it; `--yes` skips confirmation prompts for automation.
 
-## Open items
+## Notes
 
-- **SLZB control codes are wired** from [`pysmlight`](https://github.com/smlight-tech/pysmlight) and covered by tests. The one remaining enhancement is a **true live SLZB log/event stream**: SLZB-OS exposes an `/events` Server-Sent-Events endpoint that `zigbeectl logs` could stream for the `coord`/`router` sources (today it folds in `/ha_sensors` telemetry as a status header). See [`docs/slzb-api.md`](docs/slzb-api.md) for the full endpoint map.
+- **SLZB integration** is wired from [`pysmlight`](https://github.com/smlight-tech/pysmlight): the `/api2` control codes (covered by tests) and the `/events` SSE stream now surfaced live in `zigbeectl logs -f --source coord,router`. See [`docs/slzb-api.md`](docs/slzb-api.md) for the full endpoint map.
+- `device state` reads the retained `zigbee2mqtt/<name>` topic, which only exists when Z2M `retain: true` is set (off by default); otherwise use `device availability` or `events`.
 
 ## Development
 
