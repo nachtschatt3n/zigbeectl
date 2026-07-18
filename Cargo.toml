@@ -1,0 +1,55 @@
+[package]
+name = "zigbeectl"
+version = "0.1.0"
+edition = "2024"
+description = "CLI for operating a Zigbee2MQTT mesh and SLZB coordinator/router hardware"
+license = "GPL-3.0"
+repository = "https://github.com/nachtschatt3n/zigbeectl"
+homepage = "https://github.com/nachtschatt3n/zigbeectl"
+authors = ["Mathias Uhl <mathiasuhl@gmx.de>"]
+keywords = ["zigbee", "zigbee2mqtt", "mqtt", "cli", "homeautomation"]
+categories = ["command-line-utilities", "network-programming"]
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0.93"
+clap = { version = "4.5.20", features = ["derive"] }
+clap_complete = "4.5.18"
+dirs = "5.0.1"
+reqwest = { version = "0.12.9", features = ["blocking", "json", "native-tls-vendored"] }
+rumqttc = "0.24.0"
+serde = { version = "1.0.216", features = ["derive"] }
+serde_json = "1.0.132"
+serde_yaml = "0.9.34"
+thiserror = "1.0.69"
+chrono = { version = "0.4.38", features = ["clock"] }
+csv = "1.3.1"
+regex = "1.11.1"
+rpassword = "7"
+
+[dev-dependencies]
+assert_cmd = "2.0.16"
+httpmock = "0.7.0"
+predicates = "3.1.3"
+tempfile = "3.14.0"
+
+[package.metadata.deb]
+maintainer = "Mathias Uhl <mathiasuhl@gmx.de>"
+license-file = ["LICENSE", "0"]
+extended-description = "A lightweight CLI for operating a Zigbee2MQTT mesh: manage devices, pairing, network map, unified logs, and SLZB coordinator/router hardware, with dangerous operations gated behind operator-grade guards."
+depends = ["ca-certificates", "libssl3 | libssl1.1", "openssl"]
+assets = [
+    ["target/release/zigbeectl", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/zigbeectl/README.md", "644"],
+    ["LICENSE", "usr/share/doc/zigbeectl/LICENSE", "644"],
+]
+
+[package.metadata.generate-archlinux]
+pkgname = "zigbeectl"
+pkgdesc = "CLI for operating a Zigbee2MQTT mesh and SLZB coordinator/router hardware"
+license = ["GPL-3.0"]
+url = "https://github.com/nachtschatt3n/zigbeectl"
+arch = ["x86_64", "aarch64"]
+depends = ["openssl", "glibc"]
+maintainer = "Mathias Uhl <mathiasuhl@gmx.de>"
+bin = [{ path = "target/release/zigbeectl", install_path = "/usr/bin/zigbeectl" }]

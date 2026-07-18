@@ -1,0 +1,6 @@
+/target
+*.pkg.tar.zst
+*.deb
+.zigbeectl.yaml
+*.har
+*.log

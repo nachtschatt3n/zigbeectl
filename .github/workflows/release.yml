@@ -1,0 +1,254 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g., v0.1.0)'
+        required: true
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-release:
+    name: Build Release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_name: zigbeectl-linux-x86_64
+            asset_name: zigbeectl-x86_64-unknown-linux-gnu.tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact_name: zigbeectl-macos-x86_64
+            asset_name: zigbeectl-x86_64-apple-darwin.tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact_name: zigbeectl-macos-aarch64
+            asset_name: zigbeectl-aarch64-apple-darwin.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_name: zigbeectl-windows-x86_64
+            asset_name: zigbeectl-x86_64-pc-windows-msvc.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ matrix.target }}-
+            ${{ runner.os }}-cargo-
+      - name: Build release binary
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          strip target/${{ matrix.target }}/release/zigbeectl || true
+      - name: Create release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release
+          cp target/${{ matrix.target }}/release/zigbeectl release/
+          cp README.md LICENSE release/
+          tar czf ${{ matrix.asset_name }} -C release .
+          rm -rf release
+      - name: Create release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/zigbeectl.exe" "release/zigbeectl.exe"
+          Copy-Item README.md "release/"
+          Copy-Item LICENSE "release/"
+          Compress-Archive -Path release/* -DestinationPath "${{ matrix.asset_name }}" -Force
+          Remove-Item -Recurse -Force release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.asset_name }}
+          retention-days: 30
+
+  build-deb-packages:
+    name: Build DEB Packages
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cargo-deb
+        run: cargo install cargo-deb
+      - name: Install cross-compilation dependencies (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Build release binary (x86_64)
+        if: matrix.arch == 'amd64'
+        run: |
+          cargo build --release --target ${{ matrix.target }}
+          strip target/${{ matrix.target }}/release/zigbeectl || true
+        env:
+          OPENSSL_STATIC: 1
+          OPENSSL_VENDORED: 1
+      - name: Build release binary (aarch64)
+        if: matrix.arch == 'arm64'
+        run: |
+          CARGO_BUILD_JOBS=1 cargo build --release --target ${{ matrix.target }}
+          strip target/${{ matrix.target }}/release/zigbeectl || true
+        env:
+          OPENSSL_STATIC: 1
+          OPENSSL_VENDORED: 1
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          PKG_CONFIG_ALLOW_CROSS: 1
+          OPENSSL_BUILD_JOBS: 1
+          MAKEFLAGS: "-j1"
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=${GITHUB_REF#refs/tags/}
+          fi
+          echo "version=${VERSION#v}" >> $GITHUB_OUTPUT
+      - name: Build DEB package
+        run: |
+          cargo deb --target ${{ matrix.target }} --no-build
+          mv target/${{ matrix.target }}/debian/zigbeectl_*.deb \
+             zigbeectl_${{ steps.version.outputs.version }}_${{ matrix.arch }}.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zigbeectl-deb-${{ matrix.arch }}
+          path: zigbeectl_*_${{ matrix.arch }}.deb
+          retention-days: 30
+
+  publish-crates-io:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=${GITHUB_REF#refs/tags/}
+          fi
+          echo "version=${VERSION#v}" >> $GITHUB_OUTPUT
+      - name: Verify version matches Cargo.toml
+        run: |
+          CARGO_VERSION=$(grep '^version =' Cargo.toml | head -1 | cut -d'"' -f2)
+          TAG_VERSION="${{ steps.version.outputs.version }}"
+          if [ "$CARGO_VERSION" != "$TAG_VERSION" ]; then
+            echo "Error: Cargo.toml ($CARGO_VERSION) != tag ($TAG_VERSION)"
+            exit 1
+          fi
+          echo "✓ Version matches: $CARGO_VERSION"
+      - name: Run tests
+        run: cargo test --all-targets
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features -- -W clippy::all
+      - name: Dry-run publish
+        run: cargo publish --dry-run --allow-dirty
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "⚠️  CRATES_IO_TOKEN not set. Skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish --allow-dirty
+
+  create-release:
+    name: Create Release
+    needs: [build-release, build-deb-packages]
+    runs-on: ubuntu-latest
+    if: always() && (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch')
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+        continue-on-error: true
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=${GITHUB_REF#refs/tags/}
+          fi
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+      - name: Generate checksums
+        shell: bash
+        run: |
+          if [ -d artifacts ] && [ "$(ls -A artifacts 2>/dev/null)" ]; then
+            cd artifacts
+            find . -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.deb" \) -exec sha256sum {} \; > checksums.txt || touch checksums.txt
+            cd ..
+          else
+            mkdir -p artifacts && touch artifacts/checksums.txt
+          fi
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Release ${{ steps.version.outputs.version }}
+          make_latest: true
+          body: |
+            ## zigbeectl ${{ steps.version.outputs.version }}
+
+            ### Install
+            ```bash
+            cargo install zigbeectl
+            ```
+
+            Or download a prebuilt binary below (Linux/macOS/Windows + `.deb`),
+            extract, and move `zigbeectl` onto your `PATH`.
+          files: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+            artifacts/**/*.deb
+            artifacts/**/checksums.txt
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,222 @@
+// zigbeectl - CLI for operating a Zigbee2MQTT mesh and SLZB hardware
+// Copyright (C) 2026 Mathias Uhl <mathiasuhl@gmx.de>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+//! `device` subcommands: list / show / rename / remove / stale.
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+use super::Ctx;
+use crate::guards;
+
+const DEVICE_COLUMNS: &[&str] = &[
+    "ieee_address",
+    "friendly_name",
+    "type",
+    "model",
+    "interview_completed",
+    "last_seen",
+];
+
+/// Read the `bridge/devices` array from the broker.
+pub fn read_devices(ctx: &Ctx) -> Result<Vec<Value>> {
+    let mqtt = ctx.mqtt()?;
+    let v = mqtt.read_retained("bridge/devices", ctx.read_timeout())?;
+    match v {
+        Value::Array(a) => Ok(a),
+        other => bail!("expected an array from bridge/devices, got: {other}"),
+    }
+}
+
+/// Lift `definition.model`/`vendor` to top-level `model`/`vendor` so they render
+/// as table columns.
+pub fn flatten_device(dev: &Value) -> Value {
+    let mut out = dev.clone();
+    if let Some(obj) = out.as_object_mut()
+        && let Some(def) = dev.get("definition")
+    {
+        if let Some(model) = def.get("model") {
+            obj.insert("model".into(), model.clone());
+        }
+        if let Some(vendor) = def.get("vendor") {
+            obj.insert("vendor".into(), vendor.clone());
+        }
+    }
+    out
+}
+
+pub fn list(ctx: &Ctx) -> Result<()> {
+    let devices = read_devices(ctx)?;
+    let flat: Vec<Value> = devices.iter().map(flatten_device).collect();
+    ctx.render(&Value::Array(flat), DEVICE_COLUMNS)
+}
+
+pub fn show(ctx: &Ctx, id: &str) -> Result<()> {
+    let devices = read_devices(ctx)?;
+    match guards::resolve_device(&devices, id) {
+        Some(d) => ctx.render(d, &[]),
+        None => bail!("no device matching {id:?} in bridge/devices"),
+    }
+}
+
+pub fn rename(ctx: &Ctx, from: &str, to: &str) -> Result<()> {
+    let payload = guards::device_rename_payload(from, to);
+    if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would publish to {}/bridge/request/device/rename: {payload}",
+            ctx.cfg.base_topic
+        ));
+        return Ok(());
+    }
+    let mqtt = ctx.mqtt()?;
+    mqtt.publish_json("bridge/request/device/rename", &payload)?;
+    ctx.note(&format!("renamed {from:?} -> {to:?}"));
+    Ok(())
+}
+
+pub fn remove(ctx: &Ctx, id: &str, force: bool) -> Result<()> {
+    // Force-remove requires the 3-step pre-flight: snapshot the device list,
+    // verify the IEEE resolves to a real device, then confirm.
+    if force {
+        let devices = read_devices(ctx)?;
+        let dev = guards::force_remove_preflight(&devices, id)?;
+        ctx.note("force-remove pre-flight — target device:");
+        ctx.render(dev, &[])?;
+        ctx.note(
+            "force-remove leaves the device's NV claiming membership; it may keep beaconing.\n\
+             This is rarely correct — prefer a soft remove.",
+        );
+        if ctx.dry_run {
+            ctx.note(&format!(
+                "[dry-run] would publish to {}/bridge/request/device/remove: {}",
+                ctx.cfg.base_topic,
+                guards::device_remove_payload(id, true)
+            ));
+            return Ok(());
+        }
+        if !guards::confirm(
+            &format!("Proceed with FORCE remove of {id:?}?"),
+            ctx.assume_yes,
+        )? {
+            bail!("aborted");
+        }
+    } else if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would publish to {}/bridge/request/device/remove: {}",
+            ctx.cfg.base_topic,
+            guards::device_remove_payload(id, false)
+        ));
+        return Ok(());
+    }
+
+    let payload = guards::device_remove_payload(id, force);
+    let mqtt = ctx.mqtt()?;
+    mqtt.publish_json("bridge/request/device/remove", &payload)?;
+    ctx.note(&format!(
+        "{} remove requested for {id:?}",
+        if force { "FORCE" } else { "soft" }
+    ));
+    Ok(())
+}
+
+pub fn stale(ctx: &Ctx, days: f64) -> Result<()> {
+    let devices = read_devices(ctx)?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let threshold_ms = (days * 86_400_000.0) as i64;
+    let mut stale: Vec<Value> = Vec::new();
+    for d in &devices {
+        if let Some(last_ms) = last_seen_ms(d) {
+            let age = now_ms - last_ms;
+            if age > threshold_ms {
+                let mut row = flatten_device(d);
+                if let Some(obj) = row.as_object_mut() {
+                    let age_days = age as f64 / 86_400_000.0;
+                    obj.insert(
+                        "age_days".into(),
+                        serde_json::json!(format!("{age_days:.1}")),
+                    );
+                }
+                stale.push(row);
+            }
+        }
+    }
+    ctx.render(
+        &Value::Array(stale),
+        &[
+            "ieee_address",
+            "friendly_name",
+            "type",
+            "age_days",
+            "last_seen",
+        ],
+    )
+}
+
+/// Extract `last_seen` as epoch millis, accepting either a numeric epoch or an
+/// ISO-8601 string.
+pub fn last_seen_ms(dev: &Value) -> Option<i64> {
+    match dev.get("last_seen") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.timestamp_millis()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn flatten_lifts_model_and_vendor() {
+        let d = json!({
+            "ieee_address": "0x1",
+            "definition": {"model": "SLZB-06P7", "vendor": "SMLIGHT"}
+        });
+        let f = flatten_device(&d);
+        assert_eq!(f["model"], "SLZB-06P7");
+        assert_eq!(f["vendor"], "SMLIGHT");
+    }
+
+    #[test]
+    fn flatten_tolerates_missing_definition() {
+        let d = json!({"ieee_address": "0x1"});
+        let f = flatten_device(&d);
+        assert_eq!(f["ieee_address"], "0x1");
+        assert!(f.get("model").is_none());
+    }
+
+    #[test]
+    fn last_seen_from_number() {
+        assert_eq!(
+            last_seen_ms(&json!({"last_seen": 1_700_000_000_000i64})),
+            Some(1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn last_seen_from_iso() {
+        let d = json!({"last_seen": "2026-01-01T00:00:00Z"});
+        assert!(last_seen_ms(&d).is_some());
+    }
+
+    #[test]
+    fn last_seen_missing_is_none() {
+        assert_eq!(last_seen_ms(&json!({})), None);
+    }
+}

@@ -1,0 +1,36 @@
+# zigbeectl configuration — copy to ~/.config/zigbeectl/config.yaml
+# (or ./.zigbeectl.yaml for a project-local override) and edit for your mesh.
+#
+# The values below are the cberg home-lab topology; change them to point
+# zigbeectl at a different Zigbee2MQTT deployment.
+
+# MQTT broker that Zigbee2MQTT publishes to. On the cberg LAN this is the
+# mosquitto-main LoadBalancer (anonymous, plaintext). username/password are
+# optional and only needed if the broker enforces auth.
+broker:
+  host: 192.168.55.15
+  port: 1883
+  username: null
+  password: null
+
+# Zigbee2MQTT base topic (default install uses "zigbee2mqtt").
+base_topic: zigbee2mqtt
+
+# SLZB coordinator (the radio Zigbee2MQTT talks to over TCP serial).
+coordinator:
+  host: 192.168.32.20
+  serial_port: 6638
+
+# SLZB mesh router (extends coverage; optional).
+router:
+  host: 192.168.32.21
+  ieee: "0x00124b0031dffd19"
+
+# How zigbeectl reaches the Kubernetes deployment for db/health/logs ops.
+# Set use_mise: false if kubectl is already on PATH without a mise shim.
+kube:
+  namespace: home-automation
+  mosquitto_deploy: mosquitto
+  mosquitto_container: app
+  z2m_deploy: zigbee2mqtt
+  use_mise: true

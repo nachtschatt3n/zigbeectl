@@ -1,0 +1,172 @@
+# zigbeectl
+
+[![CI](https://github.com/nachtschatt3n/zigbeectl/actions/workflows/ci.yml/badge.svg)](https://github.com/nachtschatt3n/zigbeectl/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/zigbeectl.svg)](https://crates.io/crates/zigbeectl)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
+**zigbeectl is a command-line tool for operating a [Zigbee2MQTT](https://www.zigbee2mqtt.io/) home-automation mesh** — list and manage devices, open/close pairing, inspect the network map, watch a unified log stream across the broker/Z2M/adapter, and safely recover the SLZB coordinator/router hardware — with the dangerous operations gated behind the same guards a seasoned operator would apply.
+
+## Why it exists
+
+Operating a Zigbee mesh from Kubernetes means memorising long, error-prone incantations:
+
+```bash
+kubectl -n home-automation exec deploy/mosquitto -c app -- mosquitto_pub \
+  -h 127.0.0.1 -p 1883 -t zigbee2mqtt/bridge/request/permit_join -m '{"time": 0}'
+curl -s http://192.168.32.21/ha_sensors | jq .ethernet
+```
+
+Those commands carry sharp edges that nothing enforces: `permit_join` must be closed with `{"time":0}` (not `{"value":false}`, which Zigbee2MQTT silently ignores); a `device/remove force:true` needs a 3-step pre-flight; the SLZB "Zigbee Flash Mode" button must never be hit; and database edits must snapshot-then-scale-to-0 first. zigbeectl packages that operational surface into one ergonomic, testable binary and turns the hard-won safety rules into **guards you can't accidentally bypass**.
+
+## Architecture
+
+```
+                         ┌───────────────────────────┐
+                         │         zigbeectl          │
+                         └─────┬──────────┬────────┬──┘
+                        MQTT   │     HTTP │ kubectl │
+                               ▼          ▼         ▼
+                   ┌──────────────┐  ┌────────┐  ┌──────────────────┐
+                   │ mosquitto ──►│  │ SLZB   │  │ Kubernetes       │
+                   │ Zigbee2MQTT  │  │ 06P10  │  │ (db/health/logs) │
+                   │ bridge/*     │  │ 06P7   │  │                  │
+                   └──────────────┘  └────────┘  └──────────────────┘
+```
+
+- **MQTT** — device management, pairing, bridge state/info/health, and the network map, over the broker Zigbee2MQTT publishes to.
+- **HTTP** — SLZB adapter telemetry (`/ha_sensors`, `/metrics`) and liveness (`/api2`).
+- **kubectl** — pod/HelmRelease health, unified logs, and the DB-recovery flows.
+
+## Install
+
+```bash
+# From crates.io
+cargo install zigbeectl
+
+# From source
+git clone https://github.com/nachtschatt3n/zigbeectl && cd zigbeectl
+cargo install --path .
+```
+
+Prebuilt binaries for Linux/macOS/Windows (plus `.deb` and Arch packages) are attached to each [GitHub Release](https://github.com/nachtschatt3n/zigbeectl/releases).
+
+## Quick start
+
+```bash
+zigbeectl config init          # writes ~/.config/zigbeectl/config.yaml
+$EDITOR ~/.config/zigbeectl/config.yaml
+zigbeectl health               # one-shot snapshot of the whole stack
+```
+
+## Configuration
+
+zigbeectl reads a user config (`~/.config/zigbeectl/config.yaml`, override the dir with `ZIGBEECTL_CONFIG_DIR`) merged with an optional project-local `./.zigbeectl.yaml` (local wins field-by-field). Nothing is baked into the binary — point it at any mesh. See [`config.example.yaml`](config.example.yaml):
+
+```yaml
+broker:                    # MQTT broker Zigbee2MQTT publishes to
+  host: 192.168.55.15
+  port: 1883
+  username: null           # optional; only if the broker enforces auth
+  password: null
+base_topic: zigbee2mqtt
+coordinator:
+  host: 192.168.32.20
+  serial_port: 6638        # for the TCP reachability check
+router:
+  host: 192.168.32.21
+  ieee: "0x00124b0031dffd19"
+kube:                      # how db/health/logs reach the cluster
+  namespace: home-automation
+  mosquitto_deploy: mosquitto
+  mosquitto_container: app # the Z2M/mosquitto container-name gotcha, once
+  z2m_deploy: zigbee2mqtt
+  use_mise: true           # prefix kubectl with `mise exec --`
+```
+
+Global flags work on every subcommand: `-o/--output {table,json,csv,raw,llm}`, `--broker host[:port]`, `--base-topic`, `--columns`, `--sort-by`, `--filter`, `--filter-regex`, `--dry-run`, `--yes`.
+
+## Command reference
+
+### device — inspect and manage devices
+```bash
+zigbeectl device list                      # all devices as a table
+zigbeectl device show "Kitchen Sensor"     # one device by name or IEEE
+zigbeectl device rename 0x00124b00 "Porch"
+zigbeectl device remove 0x00124b00         # soft remove (recommended)
+zigbeectl device remove 0x00124b00 --force # guarded: runs the 3-step pre-flight
+zigbeectl device stale --days 5            # devices not seen in 5 days
+```
+
+### permit-join — control pairing
+```bash
+zigbeectl permit-join status
+zigbeectl permit-join open --time 120      # guarded + confirmed
+zigbeectl permit-join close                # always sends {"time":0}
+```
+
+### bridge — query the Z2M bridge
+```bash
+zigbeectl bridge info
+zigbeectl bridge state
+zigbeectl bridge health
+zigbeectl bridge map --routes              # request/response, 30–60s
+```
+
+### coordinator / router — SLZB hardware
+```bash
+zigbeectl coordinator status               # HTTP + serial reachability + bridge/info
+zigbeectl coordinator ping
+zigbeectl router status                    # judged by device row, not availability
+zigbeectl router restart-radio             # guarded "Zigbee Restart" (radio-only)
+zigbeectl router reconnect                 # guarded "Router Reconnect"
+```
+
+> **Note:** the SLZB `/api2` write codes for reboot / radio-restart / reconnect are not yet mapped (see [Open items](#open-items)); those commands currently report a clear "not yet wired" message rather than guessing an action code.
+
+### db — recovery
+```bash
+zigbeectl db snapshot                                  # runs a safe exec cp
+zigbeectl db inject 0x00124b0031dffd19 SLZB-06P7        # snapshot + emit §4d sequence
+zigbeectl db rollback database.db.bak-2026-07-14-preinj # emit §11 sequence
+```
+
+### logs — unified view
+```bash
+zigbeectl logs --tail 50                   # merged, time-ordered
+zigbeectl logs -f                          # live tail across all sources
+zigbeectl logs --source z2m,mosquitto --level warn
+```
+
+### health / ghost-scan
+```bash
+zigbeectl health                           # aggregate read-only snapshot
+zigbeectl ghost-scan                       # find orphan rows vs physical SLZBs
+```
+
+## Safety & guards
+
+zigbeectl enforces the operational rules from `docs/sops/zigbee2mqtt.md` **by construction**:
+
+- **permit_join close is always `{"time":0}`.** The payload builder cannot emit `{"value":false}`.
+- **Force-remove runs a 3-step pre-flight.** `--force` snapshots the device list, requires the IEEE/name to resolve to a real listed device, prints it, and demands confirmation before adding `"force":true`.
+- **No Flash-Mode.** There is no command or code path that reaches the SLZB bootloader/Flash-Mode action (which wipes the radio's IEEE NV). `router restart-radio` is hard-wired to "Zigbee Restart".
+- **Snapshot before DB edits.** `db inject`/`db rollback` snapshot `/data/database.db` first and never auto-run a scale-to-0 + edit on the live mesh — they emit the exact, filled-in recovery sequence for you to run.
+- **Known-normal quirks aren't alarms.** `health` never flags the coordinator being absent from `bridge/devices` (by design) and judges the router by its `bridge/devices` row + network map rather than its (unreliable) availability.
+
+`--dry-run` shows exactly what any mutating command would send without sending it; `--yes` skips confirmation prompts for automation.
+
+## Open items
+
+- **SLZB `/api2` write-action codes** (reboot / Zigbee-Restart / Router-Reconnect) and the **SLZB log endpoint** are not yet mapped; capture them from the SLZB-OS UI and wire `slzb.rs`. Until then those controls fail safe and `logs` folds in SLZB telemetry rather than a true device log stream. The read paths (`status`, `ping`, `health`) work today.
+
+## Development
+
+```bash
+make lint    # cargo fmt --check + clippy
+make test    # cargo test --all-targets
+make build   # release build
+```
+
+## License
+
+GPL-3.0 — see [LICENSE](LICENSE).
