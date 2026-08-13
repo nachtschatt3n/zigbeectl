@@ -60,8 +60,10 @@ impl Ctx {
     }
 
     /// Timeout for a network-map scan (overridable with `--map-timeout`).
+    /// Generous by default: a scan grows with mesh size and Zigbee2MQTT
+    /// serialises them, so back-to-back requests queue behind each other.
     pub fn map_timeout(&self) -> Duration {
-        Duration::from_secs(self.map_timeout.unwrap_or(75))
+        Duration::from_secs(self.map_timeout.unwrap_or(150))
     }
 
     /// Render a value using the context's format and options.

@@ -56,6 +56,35 @@ fn check(name: &str, status: Status, detail: impl Into<String>) -> Value {
     json!({ "check": name, "status": status.as_str(), "detail": detail.into() })
 }
 
+/// Days without a `lastSeen` update before a router counts as dropped.
+const ROUTER_STALE_DAYS: f64 = 2.0;
+
+/// Classify a router's mesh membership from its network-map node.
+///
+/// The SOP §4f drop fingerprint is **0 links + a stale `lastSeen`** — a `failed`
+/// entry on its own is NOT a drop: `routingTable` (and often `lqi`) reads fail
+/// routinely on healthy routers, including mains-powered Hue lights. Flagging any
+/// `failed` entry produced a FAIL on a router with 12 links seen seconds ago, so
+/// `failed` is reported as detail and only *escalated* when links are also absent.
+fn router_mesh_status(links: usize, failed: &[String], age_days: Option<f64>) -> (Status, String) {
+    let stale = age_days.is_some_and(|d| d > ROUTER_STALE_DAYS);
+    match (links, stale) {
+        (0, _) => (
+            Status::Fail,
+            " — NO links: router is not in the mesh (SOP §4f recovery ladder)".into(),
+        ),
+        (_, true) => (
+            Status::Fail,
+            format!(" — has links but not heard from in >{ROUTER_STALE_DAYS:.0}d"),
+        ),
+        _ if failed.iter().any(|f| f == "lqi") => (
+            Status::Warn,
+            " — in the mesh, but its neighbour table (lqi) could not be read".into(),
+        ),
+        _ => (Status::Ok, String::new()),
+    }
+}
+
 /// Returns a process exit code: 0 = all clear, 1 = at least one FAIL.
 pub fn run(ctx: &Ctx, quick: bool) -> Result<i32> {
     let mut checks: Vec<Value> = Vec::new();
@@ -232,25 +261,58 @@ pub fn run(ctx: &Ctx, quick: bool) -> Result<i32> {
                     Some(node) => {
                         let links = bridge::mesh_link_count(&mesh, ieee);
                         let failed = bridge::node_failed(node);
-                        let age = bridge::node_last_seen(node)
-                            .map(|ms| format!("{:.1}d", (now_ms - ms) as f64 / 86_400_000.0))
+                        let age_days = bridge::node_last_seen(node)
+                            .map(|ms| (now_ms - ms) as f64 / 86_400_000.0);
+                        let age = age_days
+                            .map(|d| format!("{d:.1}d"))
                             .unwrap_or_else(|| "?".into());
-                        let out_of_mesh = links == 0 || !failed.is_empty();
+                        let (status, note) = router_mesh_status(links, &failed, age_days);
                         checks.push(check(
                             "router mesh",
-                            if out_of_mesh {
-                                Status::Fail
-                            } else {
-                                Status::Ok
-                            },
-                            format!("{links} links, failed={failed:?}, lastSeen {age}"),
+                            status,
+                            format!("{links} links, failed={failed:?}, lastSeen {age}{note}"),
                         ));
                     }
-                    None => checks.push(check(
-                        "router mesh",
-                        Status::Warn,
-                        "router not present in network map",
-                    )),
+                    // The configured IEEE isn't in the map. Most often this is
+                    // config drift, not a missing router: an SLZB that loses its
+                    // network NV rejoins under a *different* (sometimes zeroed)
+                    // IEEE. List the routers that ARE present so the mismatch is
+                    // obvious instead of cryptic.
+                    None => {
+                        let routers: Vec<String> = mesh
+                            .get("nodes")
+                            .and_then(|n| n.as_array())
+                            .map(|nodes| {
+                                nodes
+                                    .iter()
+                                    .filter(|n| {
+                                        n.get("type").and_then(|t| t.as_str()) == Some("Router")
+                                    })
+                                    .map(|n| {
+                                        format!(
+                                            "{} ({})",
+                                            n.get("ieeeAddr")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("?"),
+                                            n.get("friendlyName")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("?")
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        checks.push(check(
+                            "router mesh",
+                            Status::Warn,
+                            format!(
+                                "configured router.ieee {ieee} is not in the network map — likely \
+                                 config drift (an SLZB that loses its NV rejoins under a new IEEE). \
+                                 Routers present: [{}]. Fix with `zigbeectl config set router.ieee <ieee>`.",
+                                routers.join(", ")
+                            ),
+                        ));
+                    }
                 },
                 Err(e) => checks.push(check(
                     "router mesh",
@@ -281,4 +343,47 @@ pub fn run(ctx: &Ctx, quick: bool) -> Result<i32> {
 
     // Exit code so `health` is usable in cron/monitoring: 1 on any FAIL.
     Ok(if fails > 0 { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn healthy_router_with_benign_failed_entry_is_ok() {
+        // Real case: 12 links, seen seconds ago, only routingTable unreadable.
+        // This previously FAILed — the regression this test locks down.
+        let (status, _) = router_mesh_status(12, &s(&["routingTable"]), Some(0.0));
+        assert_eq!(status, Status::Ok);
+    }
+
+    #[test]
+    fn no_links_is_a_drop() {
+        let (status, note) = router_mesh_status(0, &s(&["lqi", "routingTable"]), Some(44.7));
+        assert_eq!(status, Status::Fail);
+        assert!(note.contains("NO links"));
+    }
+
+    #[test]
+    fn links_but_stale_last_seen_is_a_drop() {
+        let (status, _) = router_mesh_status(3, &[], Some(9.0));
+        assert_eq!(status, Status::Fail);
+    }
+
+    #[test]
+    fn unreadable_lqi_with_links_is_only_a_warning() {
+        let (status, _) = router_mesh_status(1, &s(&["lqi", "routingTable"]), Some(1.4));
+        assert_eq!(status, Status::Warn);
+    }
+
+    #[test]
+    fn clean_router_is_ok_and_missing_last_seen_is_tolerated() {
+        assert_eq!(router_mesh_status(5, &[], Some(0.2)).0, Status::Ok);
+        // No lastSeen at all must not be treated as stale.
+        assert_eq!(router_mesh_status(5, &[], None).0, Status::Ok);
+    }
 }

@@ -22,9 +22,13 @@ coordinator:
   serial_port: 6638
 
 # SLZB mesh router (extends coverage; optional).
+# NOTE: an SLZB that loses its network NV rejoins under a DIFFERENT IEEE
+# (sometimes a zeroed one, as here). If `zigbeectl health` warns that this IEEE
+# is not in the network map, re-read it from `zigbeectl device list` and update:
+#   zigbeectl config set router.ieee <ieee>
 router:
   host: 192.168.32.21
-  ieee: "0x00124b0031dffd19"
+  ieee: "0x000000020000001c"
 
 # How zigbeectl reaches the Kubernetes deployment for db/health/logs ops.
 # Set use_mise: false if kubectl is already on PATH without a mise shim.
