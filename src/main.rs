@@ -286,6 +286,18 @@ enum DeviceCmd {
     State { name: String },
     /// Show a device's availability (online/offline).
     Availability { name: String },
+    /// Write attributes to a device (device-side settings).
+    Set {
+        name: String,
+        /// JSON object, e.g. '{"temperature_unit":"celsius"}'.
+        json: String,
+    },
+    /// Ask a device to report attributes now.
+    Get {
+        name: String,
+        /// JSON object, e.g. '{"state":""}'.
+        json: String,
+    },
     /// Rename a device.
     Rename { from: String, to: String },
     /// Re-run the interview (non-destructive; try before `db inject`).
@@ -465,6 +477,8 @@ fn run() -> Result<()> {
             DeviceCmd::Show { id } => commands::device::show(&ctx, id),
             DeviceCmd::State { name } => commands::device::state(&ctx, name),
             DeviceCmd::Availability { name } => commands::device::availability(&ctx, name),
+            DeviceCmd::Set { name, json } => commands::device::set(&ctx, name, json),
+            DeviceCmd::Get { name, json } => commands::device::get(&ctx, name, json),
             DeviceCmd::Rename { from, to } => commands::device::rename(&ctx, from, to),
             DeviceCmd::Interview { id } => commands::device::interview(&ctx, id),
             DeviceCmd::Configure { id } => commands::device::configure(&ctx, id),

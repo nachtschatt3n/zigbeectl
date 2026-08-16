@@ -97,6 +97,8 @@ zigbeectl device remove 0x00124b00 --force # guarded: runs the 3-step pre-flight
 zigbeectl device stale --days 5            # devices not seen in 5 days (uses network map)
 zigbeectl device state "Porch Sensor"      # live retained values (needs Z2M retain:true)
 zigbeectl device availability "Porch"      # online/offline
+zigbeectl device set "Porch" '{"temperature_unit":"celsius"}'   # write a device setting
+zigbeectl device get "Porch" '{"state":""}'                    # ask it to report now
 zigbeectl device interview 0x00124b00      # re-interview (try before `db inject`)
 zigbeectl device configure 0x00124b00      # re-run bindings + reporting
 zigbeectl device options 0x00124b00 '{"retain":true}'

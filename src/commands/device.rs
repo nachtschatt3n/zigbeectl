@@ -222,6 +222,49 @@ pub fn availability(ctx: &Ctx, name: &str) -> Result<()> {
     ctx.render(&v, &[])
 }
 
+/// Write attributes to a device (`zigbee2mqtt/<name>/set`).
+///
+/// This is how device-side settings are changed (e.g. a Tuya soil sensor's
+/// `temperature_unit`). Z2M has no response topic for `/set`, so the write is
+/// fire-and-forget; verify with `device get` or by watching the next report.
+pub fn set(ctx: &Ctx, name: &str, json: &str) -> Result<()> {
+    let payload: Value = serde_json::from_str(json)
+        .with_context(|| format!("SET payload must be a JSON object, got {json:?}"))?;
+    if !payload.is_object() {
+        bail!("SET payload must be a JSON object, e.g. '{{\"temperature_unit\":\"celsius\"}}'");
+    }
+    let topic = format!("{name}/set");
+    if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would publish to {}/{topic}: {payload}",
+            ctx.cfg.base_topic
+        ));
+        return Ok(());
+    }
+    let mqtt = ctx.mqtt()?;
+    mqtt.publish_json(&topic, &payload)?;
+    ctx.note(&format!("set {payload} on {name:?}"));
+    Ok(())
+}
+
+/// Ask a device to report attributes now (`zigbee2mqtt/<name>/get`).
+pub fn get(ctx: &Ctx, name: &str, json: &str) -> Result<()> {
+    let payload: Value = serde_json::from_str(json)
+        .with_context(|| format!("GET payload must be a JSON object, got {json:?}"))?;
+    let topic = format!("{name}/get");
+    if ctx.dry_run {
+        ctx.note(&format!(
+            "[dry-run] would publish to {}/{topic}: {payload}",
+            ctx.cfg.base_topic
+        ));
+        return Ok(());
+    }
+    let mqtt = ctx.mqtt()?;
+    mqtt.publish_json(&topic, &payload)?;
+    ctx.note(&format!("requested {payload} from {name:?}"));
+    Ok(())
+}
+
 /// Re-run the device interview (non-destructive; try this before `db inject`).
 pub fn interview(ctx: &Ctx, id: &str) -> Result<()> {
     request(
