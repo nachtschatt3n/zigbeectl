@@ -74,7 +74,7 @@ coordinator:
   serial_port: 6638        # for the TCP reachability check
 router:
   host: 192.168.32.21
-  ieee: "0x00124b0031dffd19"
+  ieee: "0x000000020000001c"   # re-read after an SLZB NV loss: it rejoins under a NEW ieee
 kube:                      # how db/health/logs reach the cluster
   namespace: home-automation
   mosquitto_deploy: mosquitto
