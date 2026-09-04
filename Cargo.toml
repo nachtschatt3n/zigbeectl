@@ -1,6 +1,6 @@
 [package]
 name = "zigbeectl"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "CLI for operating a Zigbee2MQTT mesh and SLZB coordinator/router hardware"
 license = "GPL-3.0"
